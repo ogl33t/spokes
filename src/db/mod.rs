@@ -1,5 +1,6 @@
 //! SQLite storage: opening the file, pragmas, schema migrations and the root seed.
 
+mod fork_bridge;
 mod migrations;
 pub mod position;
 

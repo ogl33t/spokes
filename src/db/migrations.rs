@@ -94,6 +94,9 @@ fn search_index(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The upstream schema version [`super::fork_bridge::convert`] lands a fork schema-4 database on.
+const FORK_BRIDGE_VERSION: i64 = 5;
+
 /// The schema version a fully migrated database has.
 pub fn latest() -> i64 {
     STEPS.len() as i64
@@ -104,12 +107,25 @@ pub fn apply(conn: &mut Connection) -> anyhow::Result<()> {
 }
 
 /// Applies the steps up to schema version `target` (tests use it to build an older database).
-fn apply_to(conn: &mut Connection, target: i64) -> anyhow::Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+pub(super) fn apply_to(conn: &mut Connection, target: i64) -> anyhow::Result<()> {
+    let mut current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current > latest() {
         anyhow::bail!(
             "database schema version {current} is newer than this build supports ({}); upgrade spokes",
             latest()
+        );
+    }
+    // The ogl33t fork shipped its own step 4 (type and stage, no source). Reshape it into
+    // upstream's schema 5 once, then the steps below carry on from there.
+    if target >= FORK_BRIDGE_VERSION && super::fork_bridge::is_fork_v4(conn)? {
+        let tx = conn.transaction()?;
+        super::fork_bridge::convert(&tx).context("bridging the fork's schema 4 to schema 5")?;
+        tx.execute_batch(&format!("PRAGMA user_version = {FORK_BRIDGE_VERSION}"))?;
+        tx.commit()?;
+        current = FORK_BRIDGE_VERSION;
+        tracing::info!(
+            version = FORK_BRIDGE_VERSION,
+            "applied schema migration (fork bridge)"
         );
     }
     for (i, step) in STEPS

@@ -1,7 +1,7 @@
 ---
-status: Planned
+status: In progress
 spoke: SPOKE-388
-started:
+started: 2026-11-30
 finished:
 summary: Merge upstream brandonnorsworthy/spokes (0.34.0) into the ogl33t fork, adopt its refinement + status model with a bridging migration for the production database, and patch spokes-view to read refinement first.
 ---

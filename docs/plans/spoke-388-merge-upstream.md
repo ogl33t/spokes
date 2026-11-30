@@ -1,8 +1,8 @@
 ---
-status: In progress
+status: Done
 spoke: SPOKE-388
 started: 2026-11-30
-finished:
+finished: 2026-11-30
 summary: Merge upstream brandonnorsworthy/spokes (0.34.0) into the ogl33t fork, adopt its refinement + status model with a bridging migration for the production database, and patch spokes-view to read refinement first.
 ---
 
@@ -132,3 +132,27 @@ Not authorized: tags, `spokes restore` on production (only after asking), other 
 - **Stalled noise:** 15 nodes become unclaimed `in_progress` and show as stalled in `next` until claimed, finished or released. Intended.
 - **Future upstream merges:** the bridge only runs on a fork-v4 database, so later upstream steps apply normally; keep `STEPS` identical to upstream.
 - **spokes-view between deploys:** the patch handles both API shapes, so the order cannot break it.
+
+## What shipped (2026-11-30)
+
+All four steps, merged and deployed on kdev3.
+
+- **spokes 0.35.0** (`ogl33t/spokes#2`, risk:full): upstream 0.34.0 merged (code and tests verbatim), README fork deploy notes, and `src/db/fork_bridge.rs` hooked into `apply_to`. Image `ghcr.io/ogl33t/spokes:sha-c3ecc7d`, stacks commit `spokes: deploy sha-c3ecc7d`.
+- **spokes-view 0.7.1** (`ogl33t/spokes-view#7`, risk:light): `stageOf` reads `refinement` when the key is present, `stageSetFor` picks the Kanban columns and Backlog filter set, `ready` label and chip. Image `ghcr.io/ogl33t/spokes-view:sha-d5aed63`, deployed first (stacks `spokes: deploy sha-d5aed63`).
+
+**Tested how**
+- Gates: spokes 150 unit (8 bridge tests) + 18 api_http + 1 backup + 43 mcp_http; spokes-view 217 web tests, cargo test, clippy, lint, format, typecheck, build.
+- Rehearsal on `spokes-20261130-164347.db`: 398 -> 398 nodes, 0 mismatches (refinement, status, work_type, claims), 16 conversions, 158 migration events, user_version 6; API and MCP get/search/next/update exercised; view against it shows idea…ready columns.
+- Production: backup `pre-0.35.0.db` (1,540,096 bytes) taken right before the pin. Bridge log: `changed=157 started_to_in_progress=15`. Live tree vs that backup: 398 -> 398 nodes, 0 mismatches, 15 conversions, no `stage` keys. MCP over HTTP: get, search, next (converted nodes stalled under NEEDS YOU), `update refinement: ready` on SPOKE-388, `search tracked: true`. `kdev3:10060` shows Ready chips and Kanban columns Idea, Brainstormed, Understood, Planned, Ready, No stage.
+
+**Deviations**
+- Plan copy lives in this repo (spokes), not spokes-view.
+- Counts moved since planning: 16 conversions at rehearsal, 15 in production (one in_progress node was finished in between).
+- Nodes with stage `done` get no event; their old stage survives only in backups.
+- Step 4 also touched `BacklogApp.tsx`, `styles.css`, `kanban.css`. `Legend.tsx` still lists the old 8 stages (left for SPOKE-389).
+- README said `compose.yml`; corrected to `compose.yaml`.
+- This Claude Code session's Spokes MCP tool schemas were cached from before the upgrade (still listing `stage`), so the `update refinement` and tracked checks ran over HTTP. A new session picks up the new schemas.
+
+**Untested / open**
+- Triage questions not acted on: spokes-view Backlog filter keeping a stage value that is no longer offered (e.g. `backlog` after the switch); `stageOf` ignoring `stage` when a `refinement` key exists. Upstream additions came along unreviewed by the fork: `.trivyignore` waiver for a libzstd CVE until 2026-12-26, scheduled `base-image-watch.yml`, docker/login-action bump.
+- Kanban cards overlap neighbouring columns in long columns; pre-existing in 0.7.0, not caused by this work.

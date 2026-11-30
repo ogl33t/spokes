@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{NODE_COLS, ToolResult, ancestors, breadcrumb, db_err, node_from_row, require};
+use super::{NODE_COLS, ToolResult, ancestors, db_err, node_from_row, path_with_ids, require};
 use crate::format::{child_line, clock, earliest, header_line, today_in};
 use crate::model::{DEFAULT_USER, Node, NodeId, ROOT_ID, Status};
 use crate::tools::args::GetArgs;
@@ -35,7 +35,7 @@ pub fn get(conn: &Connection, args: GetArgs, tz: Tz) -> ToolResult {
         .fold(None, |acc, a| earliest(acc, a.due_at.as_deref()));
     let mut out = vec![header_line(&node, today, above_due)];
     if node.parent_id.is_some() {
-        let path = breadcrumb(&above);
+        let path = path_with_ids(&above, args.full_paths.unwrap_or(false));
         out.push(if path.is_empty() {
             "(top level)".to_string()
         } else {
@@ -44,6 +44,9 @@ pub fn get(conn: &Connection, args: GetArgs, tz: Tz) -> ToolResult {
     }
     if let Some(line) = claim_line(&node, tz) {
         out.push(line);
+    }
+    if let Some(at) = &node.tracked_at {
+        out.push(format!("Tracked since {}", local_date(at, tz)));
     }
     if let Some(rule) = node
         .recur
@@ -81,6 +84,17 @@ pub fn get(conn: &Connection, args: GetArgs, tz: Tz) -> ToolResult {
     }
 
     if args.notes.unwrap_or(false) {
+        let source: Option<String> = conn
+            .query_row(
+                "SELECT source FROM nodes WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if let Some(s) = source {
+            out.push("SOURCE (the user's words)".to_string());
+            out.push(s);
+        }
         let body: Option<String> = conn
             .query_row(
                 "SELECT body FROM notes WHERE node_id = ?1",
@@ -101,7 +115,29 @@ pub fn get(conn: &Connection, args: GetArgs, tz: Tz) -> ToolResult {
         out.push("HISTORY (newest first)".to_string());
         out.extend(history(conn, id, tz)?);
     }
+    let later_step = match above.last() {
+        Some(parent) if parent.ordered => super::children(conn, parent.id)?
+            .into_iter()
+            .find(|c| !c.status.is_closed())
+            .is_some_and(|first| first.id != node.id),
+        _ => false,
+    };
+    let action = crate::hints::Action::Read {
+        node: &node,
+        later_step,
+    };
+    if let Some(line) = crate::hints::hint(&action) {
+        out.push(line);
+    }
     Ok(out.join("\n"))
+}
+
+/// The day of a stored UTC instant in the user's time zone, `2026-11-27`.
+fn local_date(timestamp: &str, tz: Tz) -> String {
+    match chrono::DateTime::parse_from_rfc3339(timestamp) {
+        Ok(t) => t.with_timezone(&tz).date_naive().to_string(),
+        Err(_) => timestamp.to_string(),
+    }
 }
 
 /// Who holds the node, what it waits on, or that a question was answered.
@@ -301,7 +337,45 @@ mod tests {
             depth: depth.map(NumArg::Number),
             notes: None,
             history: None,
+            full_paths: None,
         }
+    }
+
+    #[test]
+    fn deep_path_shows_last_three_ancestors_with_ids_unless_full_paths() {
+        let (mut conn, dir) = temp_db("get-deep-path");
+        add(&mut conn, args(None, "Personal", Kind::Area)).unwrap(); // 2
+        add(&mut conn, args(Some(2), "Development", Kind::Area)).unwrap(); // 3
+        add(&mut conn, args(Some(3), "Projects", Kind::Area)).unwrap(); // 4
+        add(&mut conn, args(Some(4), "Spokes", Kind::Task)).unwrap(); // 5
+        add(&mut conn, args(Some(5), "Leaf", Kind::Task)).unwrap(); // 6
+        let path_line = |full: Option<bool>| {
+            let mut a = get_args(Some(6), None);
+            a.full_paths = full;
+            get(&conn, a, chrono_tz::UTC)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            path_line(None),
+            "… / Development (SPOKE-3) / Projects (SPOKE-4) / Spokes (SPOKE-5)"
+        );
+        assert_eq!(
+            path_line(Some(true)),
+            "Personal (SPOKE-2) / Development (SPOKE-3) / Projects (SPOKE-4) / Spokes (SPOKE-5)"
+        );
+        // Three ancestors or fewer: nothing is cut, no leading "… / ".
+        let mut a = get_args(Some(5), None);
+        a.full_paths = None;
+        let out = get(&conn, a, chrono_tz::UTC).unwrap();
+        assert_eq!(
+            out.lines().nth(1).unwrap(),
+            "Personal (SPOKE-2) / Development (SPOKE-3) / Projects (SPOKE-4)"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -335,13 +409,14 @@ mod tests {
                 depth: None,
                 notes: Some(true),
                 history: None,
+                full_paths: None,
             },
             chrono_tz::UTC,
         )
         .unwrap();
         assert_eq!(
             out,
-            "SPOKE-3 task ordered (0/2) +notes  Deploy\nHobbies\n  1. SPOKE-4 open  Step one  <- next\n  2. SPOKE-5 open  Step two\nNOTES\nplan"
+            "SPOKE-3 task ordered (0/2) +notes  Deploy\nHobbies (SPOKE-2)\n  1. SPOKE-4 open  Step one  <- next\n  2. SPOKE-5 open  Step two\nNOTES\nplan"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

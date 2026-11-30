@@ -10,7 +10,7 @@ The design decisions that shape everything else:
 
 - **One node type.** Home, Work, a project, a step in a deploy pipeline are all the same record with a parent. Depth is unlimited because nothing in the model knows about depth.
 - **A tree, plus optional links.** Each node has exactly one parent, which keeps scope, paths and "show me everything under Work" simple. Cross-links such as "blocks" come later as a separate table, which gives you the graph without making the core one.
-- **Each parent says whether its children are ordered.** Ordered means steps: only the first unfinished child is actionable. Unordered means a grab bag.
+- **Each parent says whether its children are ordered.** Ordered means steps: only the first unfinished child is actionable. Unordered means the children are independent, but their position is still a rank: within a priority level, `next` lists them in tree order (SPOKE-1080), so moving a task up ranks it higher.
 - **Areas never finish; tasks do.** Home and House maintenance are areas. They hold work forever and never show up as something to complete.
 - **Stable short IDs** like `SPOKE-142`, global and never reused, so any device or agent can refer to the same item.
 - **Two-tier reads.** Listings return one compact line per node. The long body (plan, notes, versions, links) is fetched only when asked for, so browsing stays cheap.
@@ -123,6 +123,7 @@ CREATE TABLE nodes (
   waiting_on    TEXT,                              -- the question for the human
   claimed_by    TEXT,
   claim_expires TEXT,
+  tracked_at    TEXT,                              -- UTC instant the user's tracking began; NULL = not tracked (schema 6)
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL,
   touched_at    TEXT NOT NULL,                     -- bubbles up to ancestors
@@ -165,10 +166,10 @@ Twelve tools with flat arguments. The count is deliberately small: every tool's 
 | --- | --- | --- |
 | `next` | The queue: what needs you, what is top priority, what is due, what is stale | `scope`, `limit` (default 5) |
 | `get` | One node and an outline of its children | `id`, `depth` (default 1), `notes` (default false) |
-| `search` | Find nodes by keywords | `query`, `scope`, `include_done` |
-| `add` | Create a node, or a whole nested plan in one call | `parent`, `title`, optional fields, `children[]` |
-| `update` | Change fields, replace or append notes | `id`, fields, `notes_append` |
-| `set_status` | Mark done, dropped or reopened | `ids[]`, `status` |
+| `search` | Find nodes by keywords, or list work by state | `query`, `scope`, `include_done`, `tracked`, `state`, `claimed_by`, `untouched_days` |
+| `add` | Create a node, or a whole nested plan in one call; without `title`, add `children` under an existing parent | `parent`, `title`, optional fields (`tracked`), `before` or `after`, `children[]` |
+| `update` | Change fields, replace or append notes | `id`, fields (`tracked`), `notes_append` |
+| `set_status` | Mark done, dropped or reopened; nothing closes over unfinished work | `ids[]`, `status` |
 | `move` | Reparent or reorder | `id`, `parent`, `before` or `after` |
 | `focus` | Place a node on, or remove it from, the global ranked list | `id`, `rank` or `before`/`after` |
 | `claim` | Take a task; hides it from the queue | `id`, `agent`, `lease_minutes` |
@@ -210,9 +211,9 @@ Hobbies / Programming / Skyforge
 
 - `+notes` tells the model a body exists; the body only comes back with `notes: true`.
 - `add` accepts nested `children`, so writing a six-step plan is one call, not seven.
-- Writes return one confirmation line with the new IDs, not the whole node.
+- Writes return one confirmation line with the new IDs, not the whole node. A nested `add` adds one line per node created beneath it (id, kind, title, indented by depth) so each id can be told apart without a follow-up `get` (SPOKE-324).
 - Errors say what to do next: "SPOKE-142 is claimed by opus-red until 14:20. Pick another or ask the user."
-- The server's `instructions` field carries the conventions in a few lines: search before adding, give new nodes 2 to 5 aliases, claim before working, ask rather than guess.
+- The server's `instructions` field carries the conventions in a few lines: search before adding (and `add` itself refuses a same-title unfinished sibling and names likely duplicates), give new nodes 2 to 5 aliases, claim before working, ask rather than guess.
 
 ## Queue, claims and parallel agents
 
@@ -223,7 +224,7 @@ The red task disappears from the second terminal because the first agent claimed
 1. **Needs you.** Tasks in `waiting` with their question, then stalled tasks whose claim lease expired.
 2. **Focus list**, in rank order.
 3. **Due.** Overdue first, then anything due within 7 days.
-4. **By level**, 1 down to 4, oldest first within a level.
+4. **By level**, 1 down to 4, then tree order within a level: the depth-first walk in sibling order, the order `get` shows. Under an unordered parent, position is the rank (SPOKE-1080); when it lists two or more lines, UP NEXT ends `(Within a level, in tree order: move a task up to rank it higher.)`.
 5. **Stale.** Up to three open items untouched for 30 days or more, as a nudge.
 
 The queue lists work items, not every leaf. A node appears if it carries its own rank, level or due date; its line shows progress and the next actionable step beneath it. That keeps a six-step project to one line.
@@ -231,7 +232,7 @@ The queue lists work items, not every leaf. A node appears if it carries its own
 ### Claim lifecycle
 
 1. `claim(SPOKE-142, agent: "opus-red")` sets the task to `in_progress` with a lease, 60 minutes by default. The check and the write are a single SQL statement, so two agents cannot both win.
-2. The claimed node and everything under it vanish from `next` for everyone else.
+2. The claimed node and everything under it vanish from `next` for everyone else. The claim is on that node only: it neither takes over nor blocks claims above or beneath it.
 3. Any write by that agent on the node or its descendants renews the lease.
 4. The task ends one of four ways: `set_status done`, `release`, `ask`, or the lease running out.
 
@@ -246,7 +247,7 @@ Expiry is evaluated when the queue is read, so there is no background job to run
 
 ### Orchestrator and workers
 
-The frontier model claims the project, writes the plan as children, then hands child IDs to cheaper agents. Each worker claims its own step under its own `agent` label, reads the step's notes, does the work, appends what it did, and marks it done. Workers can run in parallel on the children of an unordered parent; an ordered parent releases one step at a time.
+The frontier model claims the project, writes the plan as children, then hands child IDs to cheaper agents. The order does not matter: a claim is refused only when another agent holds that same node, so an orchestrator can claim a project after a worker has already taken a step in it, and the reply names what others hold beneath it (SPOKE-551). Each worker claims its own step under its own `agent` label, reads the step's notes, does the work, appends what it did, and marks it done. Workers can run in parallel on the children of an unordered parent; an ordered parent releases one step at a time.
 
 Agent labels are free text supplied by the caller. Nothing verifies them in v1, which is acceptable for one user and is the first thing auth tightens.
 
@@ -254,15 +255,34 @@ Agent labels are free text supplied by the caller. Nothing verifies them in v1, 
 
 You open any chat and ask what needs you. The model shows the question, you reply in plain language, and it calls `answer`. The text is appended to the task's notes and the task returns to `open` near the top, so the next agent to pick it up finds the answer in the body.
 
+### Tracked nodes
+
+A node can be marked tracked (`tracked_at`, schema 6): the user follows it, usually an epic, and the read-only viewer lists tracked nodes with their progress (`GET /api/tracked`). It is set only through MCP (`update` or `add` with `tracked: true`; `tracked: false` clears it), tracking twice keeps the first time, and it changes nothing about status, priority, focus or `next`. Lines show a `tracked` flag, `get` shows `Tracked since <date>`, and `search` takes `tracked: true` as a filter.
+
 ## Search
 
-Search has to work when the model only half knows what you mean ("my server") and when a project has an odd spelling. Three cheap layers handle that without an embedding model.
+Search has to work when the model only half knows what you mean ("my server") and when a project has an odd spelling. Three cheap layers handle that without an embedding model, after an exact check for ids.
+
+0. **Exact ids first.** A keyword that is a node id (`958`, `#958`, `SPOKE-958`, `spoke958`, or `spoke` followed by `958`) puts that node first, marked `(id)`, even when it is done or dropped, because every node stays reachable by id. Text matches follow it, so a number that also appears in titles or notes still finds those. A number that is no node's id is searched as text only.
 
 1. **Aliases written at creation.** The `add` tool description tells the model to supply 2 to 5 aliases: synonyms, the plain spelling, what you would call it out loud. A project titled "Skyforj" gets `skyforge`, `sky forge`, `the game`. The model creating the node is the best synonym generator available, and it runs once.
 2. **Normalization.** Titles and aliases are indexed lowercased, with accents and punctuation stripped, and also in a squashed form with no spaces, so `home-lab`, `home lab` and `homelab` all match each other.
 3. **Trigram matching.** The FTS5 trigram tokenizer matches on overlapping three-letter fragments, so partial words and most typos still hit. Results are ranked title first, then aliases, then notes.
+4. **Ranking by coverage of the rarer words** (0.13.0, from agent feedback SPOKE-226, SPOKE-183 and SPOKE-774: a 7-keyword query returned 68 to 158 matches). Each keyword counts by how rare it is among the matches, times where it matched; notes-only hits are capped near one title word, because feedback notes often quote whole queries; a parent named by the words gets a small lift, more when its descendants match too, since the usual job is finding where to add. By default (`match: "best"`) matches far weaker than the best are left out and counted; `any` restores plain alternatives and `all` keeps only nodes with every keyword. Partial matches say which keywords they had.
 
-The searching model passes several keywords in one call (`server homelab nas proxmox`) and they are matched as alternatives. Each result line includes the breadcrumb path, which is what lets the model tell "Server" under Work from "Server" under Hobbies and ask you only when it is truly ambiguous.
+The searching model passes several keywords in one call (`server homelab nas proxmox`) and they are matched as alternatives, ranked by layer 4. Each result line includes the breadcrumb path, which is what lets the model tell "Server" under Work from "Server" under Hobbies and ask you only when it is truly ambiguous.
+
+### Listing leftover work
+
+`next` is a queue, so it hides what sits under a held or waiting parent, and nothing else matched on status: after agents died mid-task the only way to find their claims was to walk the tree (SPOKE-1029). `search` therefore takes three more filters, which combine with each other, with keywords and with `scope`, and which list every match when the query is left out:
+
+| Filter | Matches |
+| --- | --- |
+| `state` (`status` is accepted too) | `stalled` (the lease ran out), `claimed` (live lease), `in_progress` (both), `waiting` (on the user), `open` (nobody holds it), `children_done` (nothing open at any depth beneath it, at least one direct subtask done, itself unfinished), `under_closed` (unfinished under a done or dropped node) |
+| `claimed_by` | Claimed, stalled and waiting tasks held by that agent label |
+| `untouched_days` | Tasks with no activity on or beneath them for that many days, deferred ones left out; oldest first without keywords |
+
+They match unfinished tasks only, never areas. Each line ends with the holder and the expiry (or the question, or the idle time). Open work under a done or dropped node stays hidden and counted, as elsewhere in search, until `include_done: true`. Since SPOKE-345 no write on clean data can create such work; `under_closed` finds the tasks older data still holds this way. An empty answer means no task is hidden; it does not list areas, as no state filter does.
 
 If this proves too literal in practice, v2 adds an embedding column with a SQLite vector extension. It is not worth the moving parts on day one.
 
@@ -338,7 +358,13 @@ Settled on 2026-11-14:
 | Clients | Claude Code, OpenCode and open models, all on your own network. No public URL or token is needed for these. The Claude web and mobile apps are deferred |
 | Lease length | 60 minutes for now, renewed by any write; revisit once agents are running |
 | Closing parents | The server suggests closing a parent when its last child is done; it never closes one itself |
+| Closing over open work | Settled 2026-11-27 (SPOKE-345): done and dropped are refused while anything beneath is unfinished, and reopening under closed work is refused, so unfinished work is never hidden. Nothing cascades; the caller names every id |
 | IDs | `SPOKE-123` |
+| Unknown fields on add | Settled 2026-11-27 (SPOKE-222): `add` refuses any field it does not take, at the top or on a nested child, naming the field and the child's path, and writes nothing. Chosen over honoring `status` on add, which would need its own close rules (SPOKE-345). The refusal says what to do instead where callers are known to reach for something (`status` -> `set_status done`, `position` -> `before`/`after`). Other tools still ignore unknown fields, except `update`, which refuses `children` (SPOKE-228) |
+| Several children for an existing parent | Settled 2026-11-27 (SPOKE-228): `add` with `parent` and `children` and no `title` adds the children straight under that parent, in order, in one transaction, and replies with one line per new node (id, kind, title, indented by depth). Chosen over `children` on `update` or a new tool because it is the call agents reached for in the feedback, it reuses every add check unchanged, and a single add is untouched; `update` refuses `children` with a pointer to it. A fresh Sonnet agent given only "add these four steps to SPOKE-324" found it in one call |
+| Placing a node on add | Settled 2026-11-27 (SPOKE-459): `add` takes `before` or `after` (a sibling id) at the top of the call and places the new node there, like `move`, so an inserted step costs one call instead of two; `parent` may be omitted and is then the sibling's parent. Nested children are placed by their order in `children`, so `before`/`after` on a child is refused. Chosen over keeping the 0.29.2 refusal because in an ordered parent position is meaning, and a two-call insert leaves the wrong step next in between |
+| Position in an unordered parent | Settled 2026-11-27 (SPOKE-1080, built in SPOKE-1081): position is a rank. `next` sorts UP NEXT by level, then tree order (the depth-first walk in sibling order), instead of oldest first, and a footer line says so. Chosen over automatic sorting everywhere because agents reorder siblings when they plan and expect it to stick; ignoring that silently is the same failure as silently ignored fields. Focus, due and needs-you sorting are unchanged |
+| Duplicate siblings | Settled 2026-11-27 (SPOKE-260): an unfinished node may not share its title with an unfinished sibling. Titles compare as search normalizes them (case, accents, punctuation, spacing ignored). `add` (nested children included), `move` and `update title` are refused, naming the existing node; done and dropped siblings never block, and `set_status` is never refused for it. Checked in the write's transaction (MCP writes share one connection), not by a unique index, so there is no schema change and the rule can use the search normalization. `add` also lists up to three likely duplicates tree-wide (same title, alias match, most of the same words, or a closed same-title sibling), even with hints off. The agent label stays optional; `add` without one gets a hint asking for it |
 
 Still open:
 

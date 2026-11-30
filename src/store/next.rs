@@ -2,7 +2,8 @@
 //!
 //! Sections, in order: NEEDS YOU (questions, then stalled claims), FOCUS (the global
 //! ranked list), DUE SOON (overdue, then due within 7 days), UP NEXT (by priority
-//! level 1..4, oldest first; unset levels inherit the nearest ancestor's) and STALE
+//! level 1..4, then tree order: the depth-first walk in sibling order, so within a level
+//! a task placed higher comes first; unset levels inherit the nearest ancestor's) and STALE
 //! (up to three work items untouched for 30 days). A node is listed once at most, and
 //! so is each actionable step: a line whose `next:` step (or, for a leaf, the node
 //! itself) is already represented higher up is dropped, so a project and its sub-project
@@ -22,10 +23,10 @@ use chrono::{Duration, NaiveDate, Utc};
 use rusqlite::{Connection, params};
 
 use super::focus::{focus_numbers, too_long_note};
-use super::{NODE_COLS, ToolResult, ancestors, db_err, node_from_row, require};
+use super::{NODE_COLS, ToolResult, ancestors, db_err, node_from_row, refuse_stage, require};
 use crate::db::now;
 use crate::format::{Row, ago, due_flag, is_unplanned, parse_date, progress, render_rows};
-use crate::model::{DEFAULT_USER, Kind, Node, NodeId, ROOT_ID, Stage, Status, WorkType};
+use crate::model::{DEFAULT_USER, Kind, Node, NodeId, ROOT_ID, Refinement, Status, WorkType};
 use crate::tools::args::NextArgs;
 
 const DEFAULT_LIMIT: i64 = 5;
@@ -35,6 +36,8 @@ const DUE_SOON_DAYS: i64 = 7;
 /// STALE: untouched for at least this many days, at most this many lines.
 const STALE_DAYS: i64 = 30;
 const STALE_MAX: usize = 3;
+/// Under UP NEXT when it lists two or more lines, so agents can see position counts.
+const ORDER_FOOTER: &str = "(Within a level, in tree order: move a task up to rank it higher.)";
 
 pub fn next(conn: &Connection, args: NextArgs, today: NaiveDate) -> ToolResult {
     let scope_id = match &args.scope {
@@ -45,13 +48,18 @@ pub fn next(conn: &Connection, args: NextArgs, today: NaiveDate) -> ToolResult {
         Some(l) => l.parse("limit")?.clamp(1, MAX_LIMIT),
         None => DEFAULT_LIMIT,
     } as usize;
+    refuse_stage(args.stage.as_ref())?;
     let filter = Filter {
         work_type: args
             .work_type
             .as_deref()
             .map(WorkType::parse_loose)
             .transpose()?,
-        stage: args.stage.as_deref().map(Stage::parse_loose).transpose()?,
+        refinement: args
+            .refinement
+            .as_deref()
+            .map(Refinement::parse_loose)
+            .transpose()?,
     };
     let scope = require(conn, scope_id)?;
     if scope.status.is_closed() {
@@ -140,7 +148,8 @@ pub fn next(conn: &Connection, args: NextArgs, today: NaiveDate) -> ToolResult {
         key(a).cmp(&key(b))
     });
     rest.sort_by(|a, b| {
-        let key = |i: &Item| (i.sort_level(), i.node.created_at.clone(), i.node.id);
+        // Within a level, tree order: sibling position is a rank (SPOKE-1080).
+        let key = |i: &Item| (i.sort_level(), i.walk_order);
         key(a).cmp(&key(b))
     });
 
@@ -249,6 +258,10 @@ pub fn next(conn: &Connection, args: NextArgs, today: NaiveDate) -> ToolResult {
         }
         out.push((*title).to_string());
         out.extend(render_rows(rows, id_width));
+        // Not a hint: it says how the list is sorted, so it shows with hints off too.
+        if *title == "UP NEXT" && rows.len() >= 2 {
+            out.push(ORDER_FOOTER.to_string());
+        }
     }
     if let Some(note) = too_long_note(ranks.len()) {
         out.push(format!("({note})"));
@@ -259,33 +272,41 @@ pub fn next(conn: &Connection, args: NextArgs, today: NaiveDate) -> ToolResult {
             total - shown.len()
         ));
     }
+    let work_items: usize = sections
+        .iter()
+        .filter(|(title, _)| matches!(*title, "FOCUS" | "DUE SOON" | "UP NEXT"))
+        .map(|(_, rows)| rows.len())
+        .sum();
+    if let Some(line) = crate::hints::hint(&crate::hints::Action::Queue { work_items }) {
+        out.push(line);
+    }
     Ok(out.join("\n"))
 }
 
-/// The `type` and `stage` filters of `next`. A node matches on its own values only.
+/// The `type` and `refinement` filters of `next`. A node matches on its own values only.
 struct Filter {
     work_type: Option<WorkType>,
-    stage: Option<Stage>,
+    refinement: Option<Refinement>,
 }
 
 impl Filter {
     fn is_set(&self) -> bool {
-        self.work_type.is_some() || self.stage.is_some()
+        self.work_type.is_some() || self.refinement.is_some()
     }
 
     fn matches(&self, n: &Node) -> bool {
         self.work_type.is_none_or(|t| n.work_type == Some(t))
-            && self.stage.is_none_or(|s| n.stage == Some(s))
+            && self.refinement.is_none_or(|s| n.refinement == Some(s))
     }
 
-    /// `type bug, stage in_review`, naming only the filters given.
+    /// `type bug, refinement planned`, naming only the filters given.
     fn describe(&self) -> String {
         let mut parts = Vec::new();
         if let Some(t) = self.work_type {
             parts.push(format!("type {t}"));
         }
-        if let Some(s) = self.stage {
-            parts.push(format!("stage {s}"));
+        if let Some(s) = self.refinement {
+            parts.push(format!("refinement {s}"));
         }
         parts.join(", ")
     }
@@ -295,6 +316,8 @@ impl Filter {
 struct Item {
     node: Node,
     level: Option<i64>,
+    /// Where the walk found it: depth-first, children in sibling order.
+    walk_order: usize,
 }
 
 impl Item {
@@ -320,8 +343,11 @@ fn work_row(item: &Item, tree: &Tree, today: NaiveDate) -> Row {
     if let Some(t) = node.work_type {
         flags.push(t.to_string());
     }
-    if let Some(s) = node.stage {
+    if let Some(s) = node.refinement {
         flags.push(s.to_string());
+    }
+    if node.tracked_at.is_some() {
+        flags.push("tracked".to_string());
     }
     let mut rest = node.title.clone();
     if let Some(p) = progress(node) {
@@ -529,9 +555,11 @@ impl Queue {
             }
             let level = kid.priority.or(at.level);
             let reachable = at.reachable && !blocked;
+            let walk_order = self.focus.len() + self.work.len();
             let item = || Item {
                 node: kid.clone(),
                 level,
+                walk_order,
             };
             if kid.focus_rank.is_some() {
                 // Explicitly ranked, so it is listed even behind an earlier step.
@@ -540,7 +568,7 @@ impl Queue {
                 && reachable
                 && (at.top || kid.priority.is_some() || kid.due_at.is_some())
                 // A project whose every open step is claimed, waiting or deferred has
-                // nothing to offer right now (claiming it would be refused anyway).
+                // nothing to offer right now.
                 && (tree.kids(kid.id).is_empty()
                     || tree.next_step(kid.id, kid.ordered, self.today).is_some())
             {
@@ -569,10 +597,11 @@ mod tests {
 
     fn next_args(scope: Option<i64>, limit: Option<i64>) -> NextArgs {
         NextArgs {
+            stage: None,
             scope: scope.map(IdArg::Number),
             limit: limit.map(crate::model::NumArg::Number),
             work_type: None,
-            stage: None,
+            refinement: None,
         }
     }
 
@@ -614,7 +643,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "UP NEXT\n  SPOKE-6  p1  Pay bill  unplanned\n  SPOKE-3  p2  Fix garage (0/2)  next: SPOKE-4 Buy parts\n  SPOKE-7      Someday  unplanned"
+            "UP NEXT\n  SPOKE-6  p1  Pay bill  unplanned\n  SPOKE-3  p2  Fix garage (0/2)  next: SPOKE-4 Buy parts\n  SPOKE-7      Someday  unplanned\n(Within a level, in tree order: move a task up to rank it higher.)\nNext: Claim the one you pick before starting."
         );
         let out = next(
             &conn,
@@ -623,9 +652,79 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.ends_with("(+2 more open. Pass scope or limit.)"),
+            out.ends_with("(+2 more open. Pass scope or limit.)\nNext: Claim the one you pick before starting."),
             "{out}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_level_siblings_follow_position_not_age() {
+        let (mut conn, dir) = temp_db("next-position");
+        add(&mut conn, args(None, "Home", Kind::Area)).unwrap(); // 2
+        add(&mut conn, args(Some(2), "Older", Kind::Task)).unwrap(); // 3
+        let mut newer = args(None, "Newer", Kind::Task); // 4, placed first
+        newer.before = Some(IdArg::Number(3));
+        add(&mut conn, newer).unwrap();
+        let out = next(
+            &conn,
+            next_args(None, None),
+            crate::format::today_in(chrono_tz::UTC),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "UP NEXT\n  SPOKE-4  Newer  unplanned\n  SPOKE-3  Older  unplanned\n(Within a level, in tree order: move a task up to rank it higher.)\nNext: Claim the one you pick before starting."
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_level_across_parents_follows_the_tree_walk() {
+        let (mut conn, dir) = temp_db("next-walk");
+        add(&mut conn, args(None, "First area", Kind::Area)).unwrap(); // 2
+        add(&mut conn, args(None, "Second area", Kind::Area)).unwrap(); // 3
+        // Oldest task in the second area; a deeper task with a level in the first.
+        let mut early = args(Some(3), "In second", Kind::Task); // 4
+        early.node.priority = Some(crate::model::NumArg::Number(2));
+        add(&mut conn, early).unwrap();
+        add(&mut conn, args(Some(2), "Project", Kind::Task)).unwrap(); // 5
+        let mut deep = args(Some(5), "Deep in first", Kind::Task); // 6
+        deep.node.priority = Some(crate::model::NumArg::Number(2));
+        add(&mut conn, deep).unwrap();
+        let mut late = args(Some(2), "Late in first", Kind::Task); // 7
+        late.node.priority = Some(crate::model::NumArg::Number(2));
+        add(&mut conn, late).unwrap();
+        let out = next(
+            &conn,
+            next_args(None, Some(10)),
+            crate::format::today_in(chrono_tz::UTC),
+        )
+        .unwrap();
+        let order: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|w| w.starts_with("SPOKE-"))
+            .collect();
+        // p2 in walk order: the first area's 6 (inside project 5) and 7, then the second
+        // area's 4, though 4 is the oldest. Project 5 (no level) points at step 6, which
+        // is already listed, so it is dropped.
+        assert_eq!(order, ["SPOKE-6", "SPOKE-7", "SPOKE-4"], "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_order_footer_for_a_single_line() {
+        let (mut conn, dir) = temp_db("next-one");
+        add(&mut conn, args(None, "Home", Kind::Area)).unwrap();
+        add(&mut conn, args(Some(2), "Only", Kind::Task)).unwrap();
+        let out = next(
+            &conn,
+            next_args(None, None),
+            crate::format::today_in(chrono_tz::UTC),
+        )
+        .unwrap();
+        assert!(!out.contains("tree order"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -643,14 +742,17 @@ mod tests {
             crate::format::today_in(chrono_tz::UTC),
         )
         .unwrap();
-        assert_eq!(out, "UP NEXT\n  SPOKE-3  First  unplanned");
+        assert_eq!(
+            out,
+            "UP NEXT\n  SPOKE-3  First  unplanned\nNext: Claim the one you pick before starting."
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn set_fields(conn: &Connection, id: i64, work_type: Option<&str>, stage: Option<&str>) {
+    fn set_fields(conn: &Connection, id: i64, work_type: Option<&str>, refinement: Option<&str>) {
         conn.execute(
-            "UPDATE nodes SET work_type = ?1, stage = ?2 WHERE id = ?3",
-            params![work_type, stage, id],
+            "UPDATE nodes SET work_type = ?1, refinement = ?2 WHERE id = ?3",
+            params![work_type, refinement, id],
         )
         .unwrap();
     }
@@ -661,20 +763,20 @@ mod tests {
         for title in ["Crash", "Polish", "Ship"] {
             add(&mut conn, args(Some(2), title, Kind::Task)).unwrap(); // 3, 4, 5
         }
-        set_fields(&conn, 3, Some("bug"), Some("in_review"));
+        set_fields(&conn, 3, Some("bug"), Some("ready"));
         set_fields(&conn, 4, Some("bug"), Some("planned"));
-        set_fields(&conn, 5, Some("feature"), Some("in_review"));
+        set_fields(&conn, 5, Some("feature"), Some("ready"));
         (conn, dir)
     }
 
     fn run(
         conn: &Connection,
         work_type: Option<&str>,
-        stage: Option<&str>,
+        refinement: Option<&str>,
     ) -> Result<String, String> {
         let mut a = next_args(None, None);
         a.work_type = work_type.map(str::to_string);
-        a.stage = stage.map(str::to_string);
+        a.refinement = refinement.map(str::to_string);
         next(conn, a, crate::format::today_in(chrono_tz::UTC))
     }
 
@@ -688,9 +790,9 @@ mod tests {
     }
 
     #[test]
-    fn stage_filter_keeps_only_matching_items() {
-        let (conn, dir) = typed_tree("next-stage");
-        let out = run(&conn, None, Some("in review")).unwrap();
+    fn refinement_filter_keeps_only_matching_items() {
+        let (conn, dir) = typed_tree("next-refinement");
+        let out = run(&conn, None, Some("ready")).unwrap();
         assert!(out.contains("Crash") && out.contains("Ship"), "{out}");
         assert!(!out.contains("Polish"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
@@ -699,7 +801,7 @@ mod tests {
     #[test]
     fn filters_combine_with_and() {
         let (conn, dir) = typed_tree("next-both");
-        let out = run(&conn, Some("bug"), Some("in_review")).unwrap();
+        let out = run(&conn, Some("bug"), Some("ready")).unwrap();
         assert!(out.contains("Crash"), "{out}");
         assert!(!out.contains("Polish") && !out.contains("Ship"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
@@ -709,8 +811,8 @@ mod tests {
     fn empty_filter_result_names_the_filters() {
         let (conn, dir) = typed_tree("next-none");
         assert_eq!(
-            run(&conn, Some("chore"), Some("done")).unwrap(),
-            "Nothing under SPOKE-1 To do matches type chore, stage done."
+            run(&conn, Some("chore"), Some("ready")).unwrap(),
+            "Nothing under SPOKE-1 To do matches type chore, refinement ready."
         );
         assert_eq!(
             run(&conn, Some("chore"), None).unwrap(),
@@ -729,11 +831,11 @@ mod tests {
     }
 
     #[test]
-    fn lines_show_type_and_stage_flags() {
+    fn lines_show_type_and_refinement_flags() {
         let (conn, dir) = typed_tree("next-flags");
         let out = run(&conn, None, None).unwrap();
-        assert!(out.contains("SPOKE-3  bug in_review      Crash"), "{out}");
-        assert!(out.contains("SPOKE-5  feature in_review  Ship"), "{out}");
+        assert!(out.contains("SPOKE-3  bug ready      Crash"), "{out}");
+        assert!(out.contains("SPOKE-5  feature ready  Ship"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

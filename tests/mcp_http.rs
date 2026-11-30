@@ -27,6 +27,10 @@ async fn start(db_path: &Path) -> Server {
 }
 
 async fn start_tz(db_path: &Path, tz: chrono_tz::Tz) -> Server {
+    start_with(db_path, tz, true).await
+}
+
+async fn start_with(db_path: &Path, tz: chrono_tz::Tz, hints: bool) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = Config {
@@ -36,6 +40,7 @@ async fn start_tz(db_path: &Path, tz: chrono_tz::Tz) -> Server {
         allowed_origins: Vec::new(),
         tz,
         backup: None,
+        hints,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -182,6 +187,7 @@ async fn walking_skeleton_over_http() {
             "claim",
             "focus",
             "get",
+            "guide",
             "move",
             "next",
             "recent",
@@ -206,6 +212,7 @@ async fn walking_skeleton_over_http() {
         mcp.ok("get", json!({"id": "SPOKE-1"})).await,
         "SPOKE-1 area  To do\n  - SPOKE-2 area  Home\n  - SPOKE-3 area  Work\n  - SPOKE-4 area  Hobbies"
     );
+    // No work listed, so no claim footer.
     assert_eq!(
         mcp.ok("next", json!({})).await,
         "Nothing actionable under SPOKE-1 To do. Add a task with add."
@@ -217,9 +224,10 @@ async fn walking_skeleton_over_http() {
         json!({"parent": 4, "title": "Rewire garage outlet", "priority": 2}),
     )
     .await;
+    // SPOKE-1006: a queue with work ends with the claim footer.
     assert_eq!(
         mcp.ok("next", json!({})).await,
-        "UP NEXT\n  SPOKE-5  p2  Rewire garage outlet  unplanned"
+        "UP NEXT\n  SPOKE-5  p2  Rewire garage outlet  unplanned\nNext: Claim the one you pick before starting."
     );
     assert_eq!(
         mcp.ok(
@@ -284,6 +292,102 @@ async fn walking_skeleton_over_http() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `SPOKES_HINTS=0`: the same state change gives no "Next: " line, and the rest of the
+/// reply is unchanged (SPOKE-1078).
+#[tokio::test]
+async fn hints_off_over_http() {
+    let dir = temp_dir("hints-off");
+    let db = dir.join("spokes.db");
+    for hints in [true, false] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = start_with(&db, chrono_tz::UTC, hints).await;
+        let mcp = Mcp::new(server.addr);
+        mcp.ok(
+            "add",
+            json!({"title": "Plan", "ordered": true,
+                   "children": [{"title": "One"}, {"title": "Two"}]}),
+        )
+        .await; // SPOKE-2..4
+        let first = mcp
+            .ok("set_status", json!({"ids": ["SPOKE-3"], "status": "done"}))
+            .await;
+        let last = mcp
+            .ok("set_status", json!({"ids": ["SPOKE-4"], "status": "done"}))
+            .await;
+        // The read and notes hints (SPOKE-1006), on a fresh open task nobody holds.
+        mcp.ok("add", json!({"title": "Loose"})).await; // SPOKE-5
+        let read = mcp.ok("get", json!({"id": "SPOKE-5"})).await;
+        let noted = mcp
+            .ok("update", json!({"id": "SPOKE-5", "notes_append": "x"}))
+            .await;
+        let queued = mcp.ok("next", json!({})).await;
+        let claim_hint = "Next: Working on this? Claim it first (that marks it in_progress). Finish with set_status done, or release it.";
+        if hints {
+            assert!(read.ends_with(&format!("\n{claim_hint}")), "{read}");
+            assert!(
+                noted.ends_with("\nNext: Recording progress? Claim it so other agents skip it."),
+                "{noted}"
+            );
+            assert!(
+                queued.ends_with("\nNext: Claim the one you pick before starting."),
+                "{queued}"
+            );
+        } else {
+            for out in [&read, &noted, &queued] {
+                assert!(!out.contains("Next: "), "{out}");
+            }
+        }
+        if hints {
+            assert_eq!(
+                first,
+                "SPOKE-3 done  One\nNext: SPOKE-4 Two, the next step of SPOKE-2 Plan. Claim it before starting."
+            );
+            assert!(
+                last.starts_with("SPOKE-4 done  Two\nNext: All steps of SPOKE-2 Plan are done."),
+                "{last}"
+            );
+        } else {
+            assert_eq!(first, "SPOKE-3 done  One");
+            assert_eq!(last, "SPOKE-4 done  Two");
+        }
+        server.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `SPOKES_HINTS=0` leaves out hints only: a note or source line the user wrote that
+/// starts with "Next: " comes back untouched, in get and in a write reply (SPOKE-1110).
+#[tokio::test]
+async fn hints_off_keeps_the_users_next_lines_over_http() {
+    let dir = temp_dir("hints-off-user-lines");
+    let db = dir.join("spokes.db");
+    let _ = std::fs::remove_dir_all(&dir);
+    let server = start_with(&db, chrono_tz::UTC, false).await;
+    let mcp = Mcp::new(server.addr);
+    let notes = "First line.\nNext: a line the user wrote.\nLast line.";
+    let source = "Next: ship it, the user said.";
+    mcp.ok(
+        "add",
+        json!({"title": "Mine", "notes": notes, "source": source}),
+    )
+    .await; // SPOKE-2
+    let got = mcp.ok("get", json!({"id": "SPOKE-2", "notes": true})).await;
+    assert!(got.contains(notes), "{got}");
+    assert!(got.contains(source), "{got}");
+    // The only "Next: " lines are the user's own: no hint was added.
+    let next_lines: Vec<&str> = got.lines().filter(|l| l.starts_with("Next: ")).collect();
+    assert_eq!(
+        next_lines,
+        [
+            "Next: ship it, the user said.",
+            "Next: a line the user wrote."
+        ],
+        "{got}"
+    );
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The M1 "done when": a six-step plan is written and walked in three calls, then
 /// move, update and notes round-trip and the tree's error paths answer usefully.
 #[tokio::test]
@@ -318,14 +422,23 @@ async fn tree_over_http() {
                    "agent": "it", "children": children}),
         )
         .await;
-    assert_eq!(
-        added,
-        "Added SPOKE-5 task  Deploy game to production  (under SPOKE-4 Skyforge), with 6 beneath it in the order given: SPOKE-6..SPOKE-11"
+    // The created tree, one line per node (SPOKE-324); the add hint (SPOKE-1079) follows.
+    assert!(
+        added.starts_with(
+            "Added SPOKE-5 task  Deploy game to production  (under SPOKE-4 Skyforge), with 6 beneath it in the order given:\n  \
+             SPOKE-6 task  Map the pipeline\n  \
+             SPOKE-7 task  Write the pipeline\n  \
+             SPOKE-8 task  Add secrets\n  \
+             SPOKE-9 task  Push and run the deployment\n  \
+             SPOKE-10 task  Verify in production\n  \
+             SPOKE-11 task  Retro\n"
+        ),
+        "{added}"
     );
 
     // Call 2: the plan with its next step.
     let plan = "SPOKE-5 task p1 due Nov 20 2030 ordered (0/6) +notes  Deploy game to production\n\
-                Hobbies / Programming / Skyforge\n  \
+                Hobbies (SPOKE-2) / Programming (SPOKE-3) / Skyforge (SPOKE-4)\n  \
                 1. SPOKE-6 open  Map the pipeline  <- next\n  \
                 2. SPOKE-7 open  Write the pipeline\n  \
                 3. SPOKE-8 open  Add secrets\n  \
@@ -338,7 +451,7 @@ async fn tree_over_http() {
     assert_eq!(
         mcp.ok("set_status", json!({"ids": ["SPOKE-6"], "status": "done"}))
             .await,
-        "SPOKE-6 done  Map the pipeline\nNext step of SPOKE-5 Deploy game to production: SPOKE-7 Write the pipeline"
+        "SPOKE-6 done  Map the pipeline\nNext: SPOKE-7 Write the pipeline, the next step of SPOKE-5 Deploy game to production. Claim it before starting."
     );
     let walked = mcp.ok("get", json!({"id": "SPOKE-5"})).await;
     assert!(walked.contains("(1/6)"), "{walked}");
@@ -352,7 +465,7 @@ async fn tree_over_http() {
     );
     assert_eq!(walked.matches("<- next").count(), 1, "{walked}");
     assert_eq!(
-        mcp.ok("next", json!({})).await,
+        queue(mcp.ok("next", json!({})).await),
         "UP NEXT\n  SPOKE-5  p1 due Nov 20 2030  Deploy game to production (1/6)  next: SPOKE-7 Write the pipeline"
     );
 
@@ -385,8 +498,13 @@ async fn tree_over_http() {
             json!({"id": "SPOKE-7", "notes_append": "Used deploy.yml.", "agent": "it"})
         )
         .await,
-        "Updated SPOKE-7  Write the pipeline  (notes appended)"
+        "Updated SPOKE-7  Write the pipeline  (notes appended)\nNext: Recording progress? Claim it so other agents skip it."
     );
+    // SPOKE-1006: get hints at claiming only the step to start, not a later one.
+    let start = mcp.ok("get", json!({"id": "SPOKE-7"})).await;
+    assert!(start.ends_with("\nNext: Working on this? Claim it first (that marks it in_progress). Finish with set_status done, or release it."), "{start}");
+    let later = mcp.ok("get", json!({"id": "SPOKE-8"})).await;
+    assert!(!later.contains("Next: "), "{later}");
     mcp.ok(
         "update",
         json!({"id": "SPOKE-7", "notes_append": "Added a cache step."}),
@@ -401,18 +519,18 @@ async fn tree_over_http() {
     assert!(!listing.contains("Target: the VPS"), "{listing}");
     let body = mcp.ok("get", json!({"id": "SPOKE-7", "notes": true})).await;
     assert!(
-        body.ends_with("NOTES\nUsed deploy.yml.\n\nAdded a cache step."),
+        body.ends_with("NOTES\nUsed deploy.yml.\n\nAdded a cache step.\nNext: Working on this? Claim it first (that marks it in_progress). Finish with set_status done, or release it."),
         "{body}"
     );
     mcp.ok("update", json!({"id": "SPOKE-7", "notes": "Replaced."}))
         .await;
     let body = mcp.ok("get", json!({"id": "SPOKE-7", "notes": true})).await;
-    assert!(body.ends_with("NOTES\nReplaced."), "{body}");
+    assert!(body.ends_with("NOTES\nReplaced.\nNext: Working on this? Claim it first (that marks it in_progress). Finish with set_status done, or release it."), "{body}");
     mcp.ok("update", json!({"id": "SPOKE-7", "notes": ""}))
         .await;
     let body = mcp.ok("get", json!({"id": "SPOKE-7", "notes": true})).await;
     assert!(
-        body.ends_with("(no notes)") && !body.contains("+notes"),
+        body.ends_with("(no notes)\nNext: Working on this? Claim it first (that marks it in_progress). Finish with set_status done, or release it.") && !body.contains("+notes"),
         "{body}"
     );
 
@@ -437,7 +555,8 @@ async fn tree_over_http() {
     assert_eq!(
         mcp.ok("move", json!({"id": "SPOKE-8", "before": "SPOKE-7"}))
             .await,
-        "Moved SPOKE-8  Add secrets  (under SPOKE-5 Deploy game to production, 2 of 6)"
+        // The new next step gets the move hint (SPOKE-1079).
+        "Moved SPOKE-8  Add secrets  (under SPOKE-5 Deploy game to production, 2 of 6)\nNext: The next step of SPOKE-5 Deploy game to production is now SPOKE-8 Add secrets."
     );
     let listing = mcp.ok("get", json!({"id": "SPOKE-5"})).await;
     assert!(
@@ -449,7 +568,8 @@ async fn tree_over_http() {
     assert_eq!(
         mcp.ok("move", json!({"id": "SPOKE-11", "parent": "SPOKE-4"}))
             .await,
-        "Moved SPOKE-11  Retro and write-up  (under SPOKE-4 Skyforge, 2 of 2)"
+        // SPOKE-11 sat after the done step, so it was next; leaving hands that back.
+        "Moved SPOKE-11  Retro and write-up  (under SPOKE-4 Skyforge, 2 of 2)\nNext: The next step of SPOKE-5 Deploy game to production is now SPOKE-8 Add secrets."
     );
     let sky = mcp.ok("get", json!({"id": "SPOKE-4"})).await;
     assert!(
@@ -546,7 +666,7 @@ async fn tree_over_http() {
         )
         .await;
     assert!(
-        done.ends_with("All steps of SPOKE-5 Deploy game to production are done. If it is finished too, mark it done with set_status."),
+        done.ends_with("Next: All steps of SPOKE-5 Deploy game to production are done. If it is finished too, mark it done with set_status."),
         "{done}"
     );
     let parent = mcp.ok("get", json!({"id": "SPOKE-5"})).await;
@@ -564,6 +684,65 @@ async fn tree_over_http() {
 // ---------------------------------------------------------------------------
 
 /// The first `SPOKE-n` in a reply, e.g. the id `add` just created.
+/// SPOKE-228: several children under a node that already exists, in one call, as an
+/// MCP client sends it (no title), and update refusing children instead of dropping them.
+#[tokio::test]
+async fn add_children_to_an_existing_parent_over_http() {
+    let dir = temp_dir("add-batch");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let project = add_node(
+        &mcp,
+        json!({"title": "Project", "ordered": true, "agent": "t"}),
+    )
+    .await;
+    let (refused, is_error) = mcp
+        .call(
+            "update",
+            json!({"id": project, "children": [{"title": "Lost"}], "agent": "t"}),
+        )
+        .await;
+    assert!(is_error, "{refused}");
+    assert!(
+        refused.contains("call add with parent: \"SPOKE-2\" and children (leave title out)"),
+        "{refused}"
+    );
+
+    let added = mcp
+        .ok(
+            "add",
+            json!({"parent": project, "agent": "t", "children": [
+                {"title": "Step one", "aliases": ["first", "one"]},
+                {"title": "Step two", "aliases": ["second", "two"], "children": [
+                    {"title": "Detail", "aliases": ["sub", "part"]}
+                ]}
+            ]}),
+        )
+        .await;
+    assert!(
+        added.starts_with(
+            "Added 3 under SPOKE-2 Project, in the order given:\n  SPOKE-3 task  Step one\n  SPOKE-4 task  Step two\n    SPOKE-5 task  Detail"
+        ),
+        "{added}"
+    );
+    let listing = mcp.ok("get", json!({"id": project})).await;
+    assert!(
+        listing.contains("1. SPOKE-3 open  Step one  <- next"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("2. SPOKE-4 open (0/1)  Step two"),
+        "{listing}"
+    );
+    // The schema no longer requires title, so the tool list must still say how to use it.
+    let tools = mcp.rpc("tools/list", json!({})).await.to_string();
+    assert!(tools.contains("leave title out"), "{tools}");
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn first_id(text: &str) -> String {
     let at = text
         .find("SPOKE-")
@@ -678,12 +857,15 @@ async fn search_over_http() {
     assert!(
         first.contains("Proxmox host rebuild")
             && first.contains(" p1")
-            && first.contains("in Hobbies / Homelab")
+            && first.contains(&format!("in Hobbies ({hobbies}) / Homelab ({homelab})"))
             && first.contains("(alias \"my server\")"),
         "{out}"
     );
     let line = line_with(&out, "Server  in Work");
-    assert!(line.contains(" p2") && line.ends_with("in Work"), "{line}");
+    assert!(
+        line.contains(" p2") && line.ends_with(&format!("in Work ({work})")),
+        "{line}"
+    );
 
     // Normalization: hyphens, spacing, case and accents do not matter.
     for q in ["home-lab", "homelab", "home lab", "HOME LAB"] {
@@ -759,8 +941,13 @@ async fn search_over_http() {
     )
     .await;
     assert!(search(&mcp, "quokka").await.contains("Quokka feeding"));
-    mcp.ok("set_status", json!({"ids": [parent], "status": "dropped"}))
-        .await;
+    let g = mcp.ok("get", json!({"id": parent})).await;
+    let kid = first_id(line_with(&g, "Quokka feeding"));
+    mcp.ok(
+        "set_status",
+        json!({"ids": [parent, kid], "status": "dropped"}),
+    )
+    .await;
     let out = search(&mcp, "quokka").await;
     assert!(
         out.starts_with("No matches")
@@ -778,7 +965,9 @@ async fn search_over_http() {
         .await;
     assert_eq!(out.lines().filter(|l| l.starts_with("  SPOKE-")).count(), 1);
     assert!(
-        out.contains("\n(+1 more matches. Add or change keywords, or pass scope.)"),
+        out.contains(
+            "\n(+1 more matches. Pass offset: 1 for the next page, or add keywords or scope.)"
+        ),
         "{out}"
     );
 
@@ -842,10 +1031,10 @@ async fn priority_inheritance_over_http() {
     )
     .await;
 
-    // Level 1 (inherited from the area), then 2, 3, 4, then unset; oldest first within a
+    // Level 1 (inherited from the area), then 2, 3, 4, then unset; tree order within a
     // level. "Deep own level" shows its own p3 under the p1 area. "Deep plain" and
     // "Step one" carry no level or date, and blocked "Step two" stays hidden despite its p2.
-    let out = mcp.ok("next", json!({"limit": 50})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 50})).await);
     assert_eq!(
         out,
         "UP NEXT\n\
@@ -858,7 +1047,8 @@ async fn priority_inheritance_over_http() {
          \x20 SPOKE-6   p3                 Deep own level  unplanned\n\
          \x20 SPOKE-12  p3                 Calm task  unplanned\n\
          \x20 SPOKE-14  p4                 Four  unplanned\n\
-         \x20 SPOKE-16                     Unset  unplanned"
+         \x20 SPOKE-16                     Unset  unplanned\n\
+         (Within a level, in tree order: move a task up to rank it higher.)"
     );
     for hidden in ["Deep plain  ", "Step one  ", "Step two"] {
         assert!(!out.contains(hidden), "{hidden}: {out}");
@@ -871,7 +1061,7 @@ async fn priority_inheritance_over_http() {
         .await;
     mcp.ok("update", json!({"id": "SPOKE-10", "due": "2099-01-02"}))
         .await;
-    let out = mcp.ok("next", json!({"limit": 50})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 50})).await);
     assert_eq!(out.matches("Step one").count(), 1, "{out}");
     assert!(
         out.contains("Pipeline (0/2)  next: SPOKE-9 Step one"),
@@ -994,7 +1184,7 @@ async fn focus_over_http() {
     focus_err(&mcp, json!({"id": 8}), "is done").await;
 
     // `next`: FOCUS first, numbered in rank order, and no repeats further down.
-    let out = mcp.ok("next", json!({"limit": 20})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 20})).await);
     assert_eq!(
         out,
         "FOCUS\n\
@@ -1021,7 +1211,7 @@ async fn focus_over_http() {
         .ok("set_status", json!({"ids": [3], "status": "done"}))
         .await;
     assert!(out.contains("(taken off the focus list)"), "{out}");
-    let out = mcp.ok("next", json!({"limit": 20})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 20})).await);
     assert!(out.starts_with("FOCUS\n  1. SPOKE-4  Beta"), "{out}");
     assert!(!out.contains("Alpha"), "{out}");
 
@@ -1038,7 +1228,7 @@ async fn focus_over_http() {
         out.ends_with("The focus list has 11 entries; keep it to about 10. Take some off with focus remove: true."),
         "{out}"
     );
-    let out = mcp.ok("next", json!({"limit": 50})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 50})).await);
     assert!(
         out.ends_with("(The focus list has 11 entries; keep it to about 10. Take some off with focus remove: true.)"),
         "{out}"
@@ -1049,6 +1239,14 @@ async fn focus_over_http() {
 }
 
 /// The leading `SPOKE-n` of every item line (not headers or the footer).
+/// A `next` reply without its claim footer (checked in `walking_skeleton_over_http`).
+fn queue(out: String) -> String {
+    match out.strip_suffix("\nNext: Claim the one you pick before starting.") {
+        Some(body) => body.to_string(),
+        None => out,
+    }
+}
+
 fn listed_ids(out: &str) -> Vec<String> {
     out.lines()
         .filter(|l| l.starts_with("  "))
@@ -1099,7 +1297,7 @@ async fn due_and_sections_over_http() {
     mcp.ok("focus", json!({"id": 15})).await;
 
     // Without NEEDS YOU or STALE yet: DUE SOON order, and the +20 day task is UP NEXT.
-    let out = mcp.ok("next", json!({"limit": 50})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 50})).await);
     let (d_over, d_soon, d_far) = (
         short(today - Duration::days(3), today),
         short(today + Duration::days(5), today),
@@ -1146,7 +1344,7 @@ async fn due_and_sections_over_http() {
     .unwrap();
     drop(conn);
 
-    let out = mcp.ok("next", json!({"limit": 8})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 8})).await);
     let days = (chrono::Utc::now()
         - "2020-01-01T00:00:00Z"
             .parse::<chrono::DateTime<chrono::Utc>>()
@@ -1185,6 +1383,7 @@ async fn due_and_sections_over_http() {
         "UP NEXT".to_string(),
         format!("  SPOKE-8   {:<upw$}  Plain p1 job  unplanned", "p1"),
         format!("  SPOKE-6   {up_flags:<upw$}  Far job  unplanned"),
+        "(Within a level, in tree order: move a task up to rank it higher.)".to_string(),
         "STALE".to_string(),
         format!("  SPOKE-11  {untouched:<uw$}  Stale one"),
         format!("  SPOKE-12  {untouched:<uw$}  Stale two"),
@@ -1213,7 +1412,7 @@ async fn due_and_sections_over_http() {
     );
 
     // With room for everything, nothing repeats and STALE stays at three lines.
-    let out = mcp.ok("next", json!({"limit": 50})).await;
+    let out = queue(mcp.ok("next", json!({"limit": 50})).await);
     let ids = listed_ids(&out);
     let unique: std::collections::HashSet<_> = ids.iter().collect();
     assert_eq!(ids.len(), unique.len(), "an id repeats: {out}");
@@ -1225,18 +1424,14 @@ async fn due_and_sections_over_http() {
     let work = add_node(&mcp, json!({"title": "Work", "kind": "area"})).await;
     mcp.ok("add", json!({"parent": work, "title": "Elsewhere job"}))
         .await;
-    assert!(
-        mcp.ok("next", json!({"limit": 50}))
-            .await
-            .contains("Elsewhere job")
-    );
-    let scoped = mcp.ok("next", json!({"scope": 2, "limit": 50})).await;
+    assert!(queue(mcp.ok("next", json!({"limit": 50})).await).contains("Elsewhere job"));
+    let scoped = queue(mcp.ok("next", json!({"scope": 2, "limit": 50})).await);
     assert!(
         !scoped.contains("Elsewhere job") && scoped.contains("Soon job"),
         "{scoped}"
     );
     assert_eq!(
-        mcp.ok("next", json!({"scope": work})).await,
+        queue(mcp.ok("next", json!({"scope": work})).await),
         "UP NEXT\n  SPOKE-17  Elsewhere job  unplanned"
     );
 
@@ -1277,7 +1472,7 @@ async fn timezone_over_http() {
 
     // Kiritimati: its own today is "due today"; Pago Pago's today is already past.
     assert_eq!(
-        k.ok("next", json!({})).await,
+        queue(k.ok("next", json!({})).await),
         due_soon([
             (
                 "SPOKE-4",
@@ -1289,7 +1484,7 @@ async fn timezone_over_http() {
     );
     // Pago Pago: its own today is "due today"; Kiritimati's today is still ahead.
     assert_eq!(
-        p.ok("next", json!({})).await,
+        queue(p.ok("next", json!({})).await),
         due_soon([
             ("SPOKE-4", "due today".to_string(), "Pago Pago day"),
             (
@@ -1370,8 +1565,8 @@ async fn two_agents_get_different_tasks_over_http() {
     .await; // 2: 3, 4, 5
 
     // Both terminals see the same top task.
-    let first = red.ok("next", json!({})).await;
-    assert_eq!(first, blue.ok("next", json!({})).await);
+    let first = queue(red.ok("next", json!({})).await);
+    assert_eq!(first, queue(blue.ok("next", json!({})).await));
     let top = listed_ids(&first)[0].clone();
     assert_eq!(top, "SPOKE-3");
 
@@ -1391,13 +1586,13 @@ async fn two_agents_get_different_tasks_over_http() {
         chrono::DateTime::parse_from_rfc3339(&expires).unwrap() - chrono::Utc::now().fixed_offset();
     assert!((58..=60).contains(&lease.num_minutes()), "{lease}");
 
-    let seen = blue.ok("next", json!({})).await;
+    let seen = queue(blue.ok("next", json!({})).await);
     assert!(!seen.contains("SPOKE-3 "), "{seen}");
     let blue_top = listed_ids(&seen)[0].clone();
     assert_eq!(blue_top, "SPOKE-4");
     blue.ok("claim", json!({"id": blue_top, "agent": "sonnet-blue"}))
         .await;
-    let seen = red.ok("next", json!({})).await;
+    let seen = queue(red.ok("next", json!({})).await);
     assert_eq!(listed_ids(&seen), ["SPOKE-5"], "{seen}");
 
     // Blue cannot take red's task; the error says who, until when, and what to do.
@@ -1407,10 +1602,11 @@ async fn two_agents_get_different_tasks_over_http() {
         json!({"id": "SPOKE-3", "agent": "sonnet-blue"}),
     )
     .await;
+    // The second line says where other work is (SPOKE-1079).
     assert_eq!(
         e,
         format!(
-            "SPOKE-3 is claimed by opus-red until {until}. Pick another task, or ask the user."
+            "SPOKE-3 is claimed by opus-red until {until}. Pick another task, or ask the user.\nNext: Call next with scope SPOKE-2 for other work under Work."
         )
     );
     // Red claiming again renews its own lease.
@@ -1459,7 +1655,7 @@ async fn two_agents_get_different_tasks_over_http() {
         "{notes}"
     );
     assert_eq!(
-        listed_ids(&blue.ok("next", json!({})).await),
+        listed_ids(&queue(blue.ok("next", json!({})).await)),
         ["SPOKE-3", "SPOKE-5"]
     );
     let e = err(
@@ -1543,7 +1739,7 @@ async fn claim_rules_and_lease_renewal_over_http() {
     // project, a worker (blue) claims a step inside it under its own label. The step
     // stays hidden from next (its ancestor is claimed); get shows the worker's claim.
     mcp.ok("claim", json!({"id": 3, "agent": "red"})).await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(!q.contains("Garage") && !q.contains("Clear"), "{q}");
     let c = mcp.ok("claim", json!({"id": 4, "agent": "blue"})).await;
     assert!(
@@ -1551,7 +1747,7 @@ async fn claim_rules_and_lease_renewal_over_http() {
             && c.contains("It is a step of SPOKE-3 Garage, which red holds as the orchestrator."),
         "{c}"
     );
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(!q.contains("Clear"), "{q}");
     let g = mcp.ok("get", json!({"id": 4})).await;
     assert!(g.contains("\nclaimed by blue until "), "{g}");
@@ -1564,13 +1760,14 @@ async fn claim_rules_and_lease_renewal_over_http() {
     mcp.ok("claim", json!({"id": 5, "agent": "red"})).await;
     mcp.ok("release", json!({"id": 5, "agent": "red"})).await;
 
-    // A step claimed by one agent blocks another from claiming its parent.
+    // A step claimed by one agent does not block another from claiming its parent
+    // (SPOKE-551). The step stays the first agent's.
     mcp.ok("claim", json!({"id": 7, "agent": "blue"})).await;
-    let e = err(&mcp, "claim", json!({"id": 6, "agent": "red"})).await;
-    assert!(
-        e.starts_with("SPOKE-7 Roof under SPOKE-6 is claimed by blue until "),
-        "{e}"
-    );
+    let c = mcp.ok("claim", json!({"id": 6, "agent": "red"})).await;
+    assert!(c.contains("SPOKE-7 Roof (blue, until "), "{c}");
+    let e = err(&mcp, "claim", json!({"id": 7, "agent": "red"})).await;
+    assert!(e.starts_with("SPOKE-7 is claimed by blue until "), "{e}");
+    mcp.ok("release", json!({"id": 6, "agent": "red"})).await;
 
     // Writes renew the writer's own claims only: the worker's on the step, the
     // orchestrator's on the project.
@@ -1717,9 +1914,10 @@ async fn ask_answer_and_stalled_leases_over_http() {
             json!({"id": 3, "agent": "sonnet-2", "question": "Install to D: or E:?"}),
         )
         .await;
+    // The second line is the ask hint (SPOKE-1079).
     assert_eq!(
         out,
-        "SPOKE-3 Set up emulator is waiting on the user: \"Install to D: or E:?\". It is at the top of next under NEEDS YOU. Stop work on it until it is answered."
+        "SPOKE-3 Set up emulator is waiting on the user: \"Install to D: or E:?\". It is at the top of next under NEEDS YOU. Stop work on it until it is answered.\nNext: When the user replies, record it with answer on SPOKE-3."
     );
     let conn = db(&path);
     conn.execute(
@@ -1727,14 +1925,15 @@ async fn ask_answer_and_stalled_leases_over_http() {
         [ts_ago(185)],
     )
     .unwrap();
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert_eq!(
         q,
         "NEEDS YOU\n\
          \x20 SPOKE-3  waiting  Set up emulator: \"Install to D: or E:?\" (sonnet-2, 3h ago)\n\
          UP NEXT\n\
          \x20 SPOKE-4  p1  Workbench  unplanned\n\
-         \x20 SPOKE-5  p3  Paint shed  unplanned"
+         \x20 SPOKE-5  p3  Paint shed  unplanned\n\
+         (Within a level, in tree order: move a task up to rank it higher.)"
     );
     let e = err(&mcp, "claim", json!({"id": 3, "agent": "opus-red"})).await;
     assert_eq!(
@@ -1765,14 +1964,15 @@ async fn ask_answer_and_stalled_leases_over_http() {
     );
     assert!(notes.contains("): E:, it has more space."), "{notes}");
     assert!(notes.contains("\nanswered "), "{notes}");
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert_eq!(
         q,
         "NEEDS YOU\n\
          \x20 SPOKE-3  answered  Set up emulator  (answered just now; claim it and read the notes)\n\
          UP NEXT\n\
          \x20 SPOKE-4  p1  Workbench  unplanned\n\
-         \x20 SPOKE-5  p3  Paint shed  unplanned"
+         \x20 SPOKE-5  p3  Paint shed  unplanned\n\
+         (Within a level, in tree order: move a task up to rank it higher.)"
     );
     // The answer is searchable (notes are indexed).
     assert!(search(&mcp, "more space").await.contains("SPOKE-3"));
@@ -1783,7 +1983,7 @@ async fn ask_answer_and_stalled_leases_over_http() {
         "{out}"
     );
     assert_eq!(
-        listed_ids(&mcp.ok("next", json!({})).await),
+        listed_ids(&queue(mcp.ok("next", json!({})).await)),
         ["SPOKE-4", "SPOKE-5"]
     );
 
@@ -1799,7 +1999,7 @@ async fn ask_answer_and_stalled_leases_over_http() {
         json!({"id": 5, "agent": "sonnet-2", "question": "Which colour?"}),
     )
     .await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert_eq!(
         q,
         "NEEDS YOU\n\
@@ -1821,7 +2021,7 @@ async fn ask_answer_and_stalled_leases_over_http() {
             && out.contains("Read its notes (get notes: true) for where opus-red got to."),
         "{out}"
     );
-    assert!(!mcp.ok("next", json!({})).await.contains("SPOKE-3"));
+    assert!(!queue(mcp.ok("next", json!({})).await).contains("SPOKE-3"));
 
     // The history on get: newest first, with who did what.
     let shown = mcp.ok("get", json!({"id": 3, "history": true})).await;
@@ -1865,7 +2065,7 @@ async fn ask_answer_and_stalled_leases_over_http() {
         json!({"id": 5, "agent": "sonnet-2", "note": "Will pick a colour later."}),
     )
     .await;
-    assert!(!mcp.ok("next", json!({})).await.contains("waiting"));
+    assert!(!queue(mcp.ok("next", json!({})).await).contains("waiting"));
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -1903,7 +2103,7 @@ async fn next_lists_each_actionable_step_once_over_http() {
     )
     .await; // 11 > 12 > 13; 14
 
-    let q = mcp.ok("next", json!({"limit": 20})).await;
+    let q = queue(mcp.ok("next", json!({"limit": 20})).await);
     assert_eq!(
         listed_ids(&q),
         ["SPOKE-4", "SPOKE-13", "SPOKE-14"],
@@ -1922,11 +2122,11 @@ async fn next_lists_each_actionable_step_once_over_http() {
     // Once the deploy step moves on to another sub-step, still one line per step.
     mcp.ok("set_status", json!({"ids": [6], "status": "done"}))
         .await;
-    let q = mcp.ok("next", json!({"limit": 20})).await;
+    let q = queue(mcp.ok("next", json!({"limit": 20})).await);
     assert_eq!(listed_ids(&q), ["SPOKE-4", "SPOKE-13", "SPOKE-14"], "{q}");
     // Without the due sub-project the parent project carries the line again.
     mcp.ok("update", json!({"id": 4, "due": ""})).await;
-    let q = mcp.ok("next", json!({"limit": 20})).await;
+    let q = queue(mcp.ok("next", json!({"limit": 20})).await);
     assert_eq!(listed_ids(&q), ["SPOKE-13", "SPOKE-3", "SPOKE-14"], "{q}");
     assert!(
         line_with(&q, "SPOKE-3 ").contains("next: SPOKE-7 Add secrets"),
@@ -1951,15 +2151,21 @@ async fn project_with_all_steps_claimed_is_not_offered_over_http() {
     )
     .await; // 2 > 3 > 4 > 5; 6
     assert_eq!(
-        listed_ids(&mcp.ok("next", json!({})).await),
+        listed_ids(&queue(mcp.ok("next", json!({})).await)),
         ["SPOKE-3", "SPOKE-6"]
     );
     mcp.ok("claim", json!({"id": 4, "agent": "opus-red"})).await;
-    assert_eq!(listed_ids(&mcp.ok("next", json!({})).await), ["SPOKE-6"]);
+    assert_eq!(
+        listed_ids(&queue(mcp.ok("next", json!({})).await)),
+        ["SPOKE-6"]
+    );
     mcp.ok("release", json!({"id": 4, "agent": "opus-red"}))
         .await;
     mcp.ok("claim", json!({"id": 5, "agent": "opus-red"})).await;
-    assert_eq!(listed_ids(&mcp.ok("next", json!({})).await), ["SPOKE-6"]);
+    assert_eq!(
+        listed_ids(&queue(mcp.ok("next", json!({})).await)),
+        ["SPOKE-6"]
+    );
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1998,7 +2204,7 @@ async fn recurrence_over_http() {
                "recur": {"every": 2, "unit": "week", "from": "completion"}}),
     )
     .await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(line_with(&q, "Check oil").contains("repeats"), "{q}");
     mcp.ok("claim", json!({"id": oil, "agent": "red"})).await;
     let out = mcp
@@ -2027,7 +2233,7 @@ async fn recurrence_over_http() {
         )
         .unwrap();
     assert_eq!(claimed, None, "claim cleared");
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(!q.contains("Check oil"), "deferred until relevant: {q}");
     let g = mcp.ok("get", json!({"id": oil, "history": true})).await;
     assert!(
@@ -2100,21 +2306,37 @@ async fn recurrence_over_http() {
     .await;
     let step = mcp.ok("get", json!({"id": review})).await;
     let inbox = first_id(line_with(&step, "Inbox zero"));
+    let week = first_id(line_with(&step, "Plan week"));
     mcp.ok("set_status", json!({"ids": [inbox], "status": "done"}))
+        .await;
+    // An unfinished step holds the whole checklist open.
+    let e = err(
+        &mcp,
+        "set_status",
+        json!({"ids": [review], "status": "done"}),
+    )
+    .await;
+    assert!(e.contains("1 unfinished under it:"), "{e}");
+    mcp.ok("set_status", json!({"ids": [week], "status": "done"}))
         .await;
     let out = mcp
         .ok("set_status", json!({"ids": [review], "status": "done"}))
         .await;
-    assert!(out.ends_with("Its 1 finished steps were reopened"), "{out}");
+    assert!(out.ends_with("Its 2 finished steps were reopened"), "{out}");
     assert_eq!(node_dates(&conn, &inbox).0, "open");
 
     // Dropping ends it.
     let out = mcp
-        .ok("set_status", json!({"ids": [review], "status": "dropped"}))
+        .ok(
+            "set_status",
+            json!({"ids": [review, inbox, week], "status": "dropped"}),
+        )
         .await;
-    assert_eq!(
-        out,
-        format!("{review} dropped  Weekly review  (it stops repeating)")
+    assert!(
+        out.starts_with(&format!(
+            "{review} dropped  Weekly review  (it stops repeating)\n"
+        )),
+        "{out}"
     );
 
     // Rules: areas never repeat; steps of an ordered parent do not repeat on their own.
@@ -2206,7 +2428,7 @@ async fn defer_until_over_http() {
     )
     .await;
     add_node(&mcp, json!({"parent": home, "title": "Now thing"})).await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(
         !q.contains("Paint") && !q.contains("Later thing") && q.contains("Now thing"),
         "{q}"
@@ -2226,7 +2448,7 @@ async fn defer_until_over_http() {
         json!({"id": solo, "agent": "red", "question": "Which color?"}),
     )
     .await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(line_with(&q, "Later thing").contains("waiting"), "{q}");
     // Clearing the deferral brings it back.
     mcp.ok("update", json!({"id": proj, "defer_until": ""}))
@@ -2235,7 +2457,7 @@ async fn defer_until_over_http() {
     let buy = first_id(line_with(&g, "Buy paint"));
     mcp.ok("update", json!({"id": buy, "defer_until": ""}))
         .await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(
         line_with(&q, "Paint").contains(&format!("next: {buy} Buy paint")),
         "{q}"
@@ -2286,7 +2508,7 @@ async fn staleness_over_http() {
         age(id, d);
     }
     age(&deferred, 90);
-    let q = mcp.ok("next", json!({"limit": 1})).await;
+    let q = queue(mcp.ok("next", json!({"limit": 1})).await);
     // UP NEXT shows Fresh (oldest created first); STALE the three oldest of the rest.
     assert!(q.contains("UP NEXT\n"), "{q}");
     let stale = &q[pos(&q, "STALE\n")..];
@@ -2319,7 +2541,7 @@ async fn staleness_over_http() {
     .await;
     mcp.ok("set_status", json!({"ids": [ids[2]], "status": "dropped"}))
         .await;
-    let q = mcp.ok("next", json!({"limit": 1})).await;
+    let q = queue(mcp.ok("next", json!({"limit": 1})).await);
     let stale = &q[pos(&q, "STALE\n")..];
     let lines: Vec<&str> = stale
         .lines()
@@ -2378,7 +2600,7 @@ async fn orchestrator_workers_and_local_history_over_http() {
         json!({"id": secrets, "agent": "sonnet-1", "question": "Which vault?"}),
     )
     .await;
-    let q = mcp.ok("next", json!({})).await;
+    let q = queue(mcp.ok("next", json!({})).await);
     assert!(line_with(&q, "Secrets").contains("waiting"), "{q}");
     assert!(!q.contains("Docs"), "{q}");
     mcp.ok(
@@ -2403,8 +2625,65 @@ async fn orchestrator_workers_and_local_history_over_http() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Claiming a task with open children names them and says to claim the subtask too
+/// (SPOKE-692); silent on a renewal, on a leaf, and once the agent holds a subtask.
+#[tokio::test]
+async fn claim_on_a_parent_hints_to_claim_the_subtask_over_http() {
+    let dir = temp_dir("hint-parent-claim");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let proj = add_node(
+        &mcp,
+        json!({"title": "Deploy", "ordered": true,
+               "children": [{"title": "Map"}, {"title": "Write"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": proj})).await;
+    let map = first_id(line_with(&g, "Map"));
+    let out = mcp
+        .ok("claim", json!({"id": proj, "agent": "opus-orch"}))
+        .await;
+    assert!(
+        out.ends_with(&format!(
+            "\nNext: {proj} has 2 open subtasks (the next step is {map} Map). Working on one? Claim that one too. Orchestrating? Keep this claim; workers can claim their own subtasks inside it."
+        )),
+        "{out}"
+    );
+    let renewed = mcp
+        .ok("claim", json!({"id": proj, "agent": "opus-orch"}))
+        .await;
+    assert!(!renewed.contains("Next: "), "{renewed}");
+    let leaf = mcp
+        .ok("claim", json!({"id": map, "agent": "opus-orch"}))
+        .await;
+    assert!(!leaf.contains("Next: "), "{leaf}");
+
+    // An unordered parent lists its open children; holding one of them silences it.
+    let bag = add_node(
+        &mcp,
+        json!({"title": "Chores", "children": [{"title": "Dishes"}, {"title": "Laundry"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": bag})).await;
+    let dishes = first_id(line_with(&g, "Dishes"));
+    let laundry = first_id(line_with(&g, "Laundry"));
+    let out = mcp.ok("claim", json!({"id": bag, "agent": "w1"})).await;
+    assert!(
+        out.contains(&format!(
+            "\nNext: {bag} has 2 open subtasks ({dishes} Dishes, {laundry} Laundry). "
+        )),
+        "{out}"
+    );
+    mcp.ok("release", json!({"id": bag, "agent": "w1"})).await;
+    mcp.ok("claim", json!({"id": dishes, "agent": "w1"})).await;
+    let out = mcp.ok("claim", json!({"id": bag, "agent": "w1"})).await;
+    assert!(!out.contains("Next: "), "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// M4 retro: a worker finishing a step inside an ordered project that the orchestrator
-/// holds claimed gets the same "Next step of ..." hint as in an unclaimed project.
+/// holds claimed gets the same "Next: ..., the next step of ..." hint as in an unclaimed project.
 #[tokio::test]
 async fn next_step_hint_inside_a_claimed_project_over_http() {
     let dir = temp_dir("hint-claimed");
@@ -2440,12 +2719,20 @@ async fn next_step_hint_inside_a_claimed_project_over_http() {
             .await;
         assert!(
             out.ends_with(&format!(
-                "\nNext step of {proj} Deploy: {next} {}",
+                "\nNext: {next} {}, the next step of {proj} Deploy. Claim it before starting.",
                 if next == &write { "Write" } else { "Secrets" }
             )),
             "{out}"
         );
     }
+    // The orchestrator noting on a step under its own claim gets no claim nudge (SPOKE-1006).
+    let noted = mcp
+        .ok(
+            "update",
+            json!({"id": secrets, "notes_append": "Plan: rotate keys.", "agent": "opus-orch"}),
+        )
+        .await;
+    assert!(!noted.contains("Next: "), "{noted}");
     // The orchestrator finishing a step itself gets the closing hint too.
     let out = mcp
         .ok(
@@ -2454,10 +2741,1471 @@ async fn next_step_hint_inside_a_claimed_project_over_http() {
         )
         .await;
     assert!(
-        out.ends_with(&format!("All steps of {proj} Deploy are done. If it is finished too, mark it done with set_status.")),
+        out.ends_with(&format!("Next: All steps of {proj} Deploy are done. If it is finished too, mark it done with set_status.")),
         "{out}"
     );
 
     server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// SPOKE-181: the user's raw words live apart from notes, are kept as typed, and only grow.
+#[tokio::test]
+async fn source_field_over_http() {
+    let dir = temp_dir("source");
+    let path = dir.join("spokes.db");
+    let server = start(&path).await;
+    let m = Mcp::new(server.addr);
+
+    // Nested add: the parent and a child each carry their own source.
+    let out = m
+        .ok(
+            "add",
+            json!({"title": "Idea", "source": "  can you make a zebra thing?  ", "notes": "my plan",
+                   "children": [{"title": "Step", "source": "and also stripes"}]}),
+        )
+        .await;
+    let idea = first_id(&out);
+    let step = format!("SPOKE-{}", idea[6..].parse::<i64>().unwrap() + 1);
+
+    // Listings only flag it; `get` shows it with notes:true, apart from the notes and untouched.
+    let plain = m.ok("get", json!({"id": idea})).await;
+    assert!(plain.contains("+notes +source"), "{plain}");
+    assert!(!plain.contains("zebra"), "{plain}");
+    let full = m.ok("get", json!({"id": idea, "notes": true})).await;
+    assert!(
+        full.contains("SOURCE (the user's words)\ncan you make a zebra thing?\nNOTES\nmy plan"),
+        "{full}"
+    );
+    let kid = m.ok("get", json!({"id": step, "notes": true})).await;
+    assert!(
+        kid.contains("SOURCE (the user's words)\nand also stripes"),
+        "{kid}"
+    );
+
+    // A node without a source shows no SOURCE block and no flag.
+    let bare = add_node(&m, json!({"title": "Bare"})).await;
+    let bare_full = m.ok("get", json!({"id": bare, "notes": true})).await;
+    assert!(
+        !bare_full.contains("SOURCE") && !bare_full.contains("+source"),
+        "{bare_full}"
+    );
+
+    // Append only: a later message is added after a blank line; the first words stay.
+    let out = m
+        .ok(
+            "update",
+            json!({"id": idea, "source_append": "follow-up: make it blue"}),
+        )
+        .await;
+    assert!(out.contains("source appended"), "{out}");
+    let full = m.ok("get", json!({"id": idea, "notes": true})).await;
+    assert!(
+        full.contains("can you make a zebra thing?\n\nfollow-up: make it blue\nNOTES"),
+        "{full}"
+    );
+    // A node with no source can start one by appending.
+    m.ok("update", json!({"id": bare, "source_append": "late words"}))
+        .await;
+    let bare_full = m.ok("get", json!({"id": bare, "notes": true})).await;
+    assert!(
+        bare_full.contains("SOURCE (the user's words)\nlate words"),
+        "{bare_full}"
+    );
+
+    // Never replaced or cleared, never empty-appended, and notes tools do not touch it.
+    for args in [
+        json!({"id": idea, "source": "rewritten"}),
+        json!({"id": idea, "source": ""}),
+    ] {
+        let e = err(&m, "update", args).await;
+        assert!(e.contains("source_append"), "{e}");
+    }
+    let e = err(&m, "update", json!({"id": idea, "source_append": "   "})).await;
+    assert!(e.contains("empty"), "{e}");
+    m.ok("update", json!({"id": idea, "notes": ""})).await;
+    let full = m.ok("get", json!({"id": idea, "notes": true})).await;
+    assert!(
+        full.contains("zebra") && full.contains("follow-up"),
+        "{full}"
+    );
+
+    // Too long is refused on add and on append, naming the child that failed.
+    let huge = "x".repeat(100_001);
+    let e = err(&m, "add", json!({"title": "Big", "source": huge})).await;
+    assert!(e.contains("source is longer"), "{e}");
+    let e = err(
+        &m,
+        "add",
+        json!({"title": "P", "children": [{"title": "Kid", "source": "x".repeat(100_001)}]}),
+    )
+    .await;
+    assert!(
+        e.contains("children[0]") && e.contains("source is longer"),
+        "{e}"
+    );
+
+    // Search finds a node by a phrase from its source, and shows the +source flag.
+    let found = search(&m, "zebra").await;
+    assert!(line_with(&found, &idea).contains("+source"), "{found}");
+
+    // The read-only API: has_source on tree nodes, the words on node detail.
+    let (_, body) = m.get_path(&format!("/api/nodes/{idea}")).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["node"]["has_source"], true);
+    assert_eq!(
+        v["node"]["source"],
+        "can you make a zebra thing?\n\nfollow-up: make it blue"
+    );
+    let (_, body) = m.get_path("/api/tree?depth=3").await;
+    let tree: Value = serde_json::from_str(&body).unwrap();
+    let flag = |title: &str| {
+        tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["title"] == title)
+            .map(|n| n["has_source"].clone())
+    };
+    assert_eq!(flag("Idea"), Some(json!(true)));
+    assert_eq!(flag("Step"), Some(json!(true)));
+    let (_, body) = m.get_path(&format!("/api/nodes/{bare}")).await;
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["node"]["source"], "late words");
+
+    // The words survive a restart.
+    server.shutdown().await;
+    let server = start(&path).await;
+    let m = Mcp::new(server.addr);
+    let full = m.ok("get", json!({"id": idea, "notes": true})).await;
+    assert!(
+        full.contains("zebra") && full.contains("follow-up"),
+        "{full}"
+    );
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The old `stage` argument is refused everywhere, so a caller never thinks it was saved.
+#[tokio::test]
+async fn old_stage_argument_is_refused_and_writes_nothing() {
+    let dir = temp_dir("stage-refused");
+    let server = start(&dir.join("spokes.db")).await;
+    let m = Mcp::new(server.addr);
+
+    let kept = first_id(&m.ok("add", json!({"title": "Kept"})).await);
+    for (tool, args) in [
+        ("add", json!({"title": "Zebra", "stage": "ready"})),
+        (
+            "add",
+            json!({"title": "Zebra", "children": [{"title": "Stripe", "stage": "ready"}]}),
+        ),
+        ("update", json!({"id": kept, "title": "Zebra", "stage": ""})),
+        ("search", json!({"query": "kept", "stage": "ready"})),
+        ("next", json!({"stage": "ready"})),
+    ] {
+        let e = err(&m, tool, args).await;
+        assert!(e.contains("renamed to refinement"), "{tool}: {e}");
+    }
+    let found = m.ok("search", json!({"query": "zebra stripe kept"})).await;
+    assert!(found.contains("Kept"), "{found}");
+    assert!(!found.contains("Zebra"), "{found}");
+    server.shutdown().await;
+}
+
+/// SPOKE-459: `after` / `before` on add place the new node in one call, the parent comes
+/// from the sibling, and the schema models read offers both.
+#[tokio::test]
+async fn add_places_the_node_before_or_after_a_sibling() {
+    let dir = temp_dir("add-after");
+    let server = start(&dir.join("spokes.db")).await;
+    let m = Mcp::new(server.addr);
+
+    let tools = m.rpc("tools/list", json!({})).await;
+    let schema = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "add")
+        .unwrap()["inputSchema"]
+        .to_string();
+    assert!(
+        schema.contains("\"after\"") && schema.contains("\"before\""),
+        "{schema}"
+    );
+
+    m.ok(
+        "add",
+        json!({"title": "Ladder", "ordered": true, "agent": "t",
+               "children": [{"title": "M0"}, {"title": "M1"}, {"title": "M2"}]}),
+    )
+    .await; // SPOKE-2, steps 3..5
+    let out = m
+        .ok(
+            "add",
+            json!({"title": "M0.5", "after": "SPOKE-3", "agent": "t"}),
+        )
+        .await;
+    assert!(
+        out.starts_with(
+            "Added SPOKE-6 task  M0.5  (under SPOKE-2 Ladder, after SPOKE-3 M0, 2 of 4)"
+        ),
+        "{out}"
+    );
+    let out = m
+        .ok(
+            "add",
+            json!({"title": "Prep", "parent": "SPOKE-2", "before": "3", "agent": "t"}),
+        )
+        .await;
+    assert!(out.contains("before SPOKE-3 M0, 1 of 5"), "{out}");
+    assert!(
+        out.contains("Next: SPOKE-7 is now the next step of SPOKE-2 Ladder."),
+        "{out}"
+    );
+    let listing = m.ok("get", json!({"id": "SPOKE-2"})).await;
+    let pos = |t: &str| {
+        listing
+            .find(t)
+            .unwrap_or_else(|| panic!("{t} in {listing}"))
+    };
+    assert!(
+        pos("Prep") < pos("  M0") && pos("  M0") < pos("M0.5") && pos("M0.5") < pos("M1"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("1. SPOKE-7 open  Prep  <- next"),
+        "{listing}"
+    );
+
+    let e = err(
+        &m,
+        "add",
+        json!({"title": "x", "before": "SPOKE-3", "after": "SPOKE-4"}),
+    )
+    .await;
+    assert!(e.contains("not both"), "{e}");
+    let e = err(
+        &m,
+        "add",
+        json!({"title": "x", "parent": "SPOKE-1", "after": "SPOKE-3"}),
+    )
+    .await;
+    assert!(e.contains("is not under SPOKE-1"), "{e}");
+    server.shutdown().await;
+}
+
+/// A field `add` does not take is refused by name at any depth, with what to do instead,
+/// and nothing is created (SPOKE-222: `status` on nested children used to vanish).
+#[tokio::test]
+async fn add_refuses_unknown_fields_and_writes_nothing() {
+    let dir = temp_dir("add-unknown");
+    let server = start(&dir.join("spokes.db")).await;
+    let m = Mcp::new(server.addr);
+
+    // The catch-all that holds unknown fields is not part of the schema models read.
+    let tools = m.rpc("tools/list", json!({})).await;
+    let schema = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "add")
+        .unwrap()["inputSchema"]
+        .to_string();
+    assert!(schema.contains("\"children\""), "{schema}");
+    assert!(!schema.contains("unknown"), "{schema}");
+
+    let kept = first_id(&m.ok("add", json!({"title": "Kept"})).await);
+    for (args, needles) in [
+        (
+            json!({"title": "Zebra", "children": [
+                {"title": "Stripe one"},
+                {"title": "Stripe two", "status": "done"}
+            ]}),
+            vec![
+                "children[1] (\"Stripe two\")",
+                "does not take status",
+                "set_status done",
+            ],
+        ),
+        (
+            json!({"title": "Zebra", "children": [{"title": "Stripe", "children": [
+                {"title": "Hoof", "parent": kept, "colour": "black"}
+            ]}]}),
+            vec![
+                "children[0].children[0] (\"Hoof\")",
+                "colour, parent",
+                "nested in",
+            ],
+        ),
+        (
+            json!({"title": "Zebra", "children": [{"title": "Stripe", "after": kept}]}),
+            vec![
+                "children[0] (\"Stripe\")",
+                "does not take after",
+                "only at the top of the call",
+            ],
+        ),
+        (
+            json!({"title": "Zebra", "parent": kept, "position": 2}),
+            vec!["does not take position", "before or after"],
+        ),
+        (
+            json!({"title": "Zebra", "colour": "black"}),
+            vec![
+                "does not take colour",
+                "Each node takes title",
+                "plus parent and agent",
+            ],
+        ),
+    ] {
+        let e = err(&m, "add", args.clone()).await;
+        for n in needles {
+            assert!(e.contains(n), "{args}: missing {n:?} in {e}");
+        }
+        assert!(e.contains("nothing was added"), "{e}");
+    }
+    let found = m
+        .ok(
+            "search",
+            json!({"query": "zebra stripe hoof kept", "match": "any"}),
+        )
+        .await;
+    assert!(found.contains("Kept"), "{found}");
+    assert!(
+        !found.contains("Zebra") && !found.contains("Stripe"),
+        "{found}"
+    );
+
+    // Known fields, parent and agent at the top, still work.
+    let ok = m
+        .ok(
+            "add",
+            json!({"title": "Zebra", "parent": kept, "agent": "t", "children": [{"title": "Stripe", "type": "chore"}]}),
+        )
+        .await;
+    assert!(ok.starts_with("Added "), "{ok}");
+    server.shutdown().await;
+}
+
+/// A closed node shows no refinement anywhere and matches no refinement filter; the stored
+/// value is kept and shows again when the node is reopened. Its type is unaffected.
+#[tokio::test]
+async fn closed_nodes_hide_refinement_until_reopened() {
+    let dir = temp_dir("closed-refinement");
+    let server = start(&dir.join("spokes.db")).await;
+    let m = Mcp::new(server.addr);
+
+    let done = first_id(
+        &m.ok(
+            "add",
+            json!({"title": "Zebra one", "type": "bug", "refinement": "ready"}),
+        )
+        .await,
+    );
+    let dropped = first_id(
+        &m.ok(
+            "add",
+            json!({"title": "Zebra two", "type": "bug", "refinement": "ready"}),
+        )
+        .await,
+    );
+    m.ok("set_status", json!({"ids": [done], "status": "done"}))
+        .await;
+    m.ok("set_status", json!({"ids": [dropped], "status": "dropped"}))
+        .await;
+
+    for id in [&done, &dropped] {
+        let got = m.ok("get", json!({"id": id})).await;
+        assert!(got.contains(" bug"), "{got}");
+        assert!(!got.contains("ready"), "{got}");
+    }
+    let all = m
+        .ok(
+            "search",
+            json!({"query": "", "type": "bug", "include_done": true}),
+        )
+        .await;
+    assert!(
+        all.contains("Zebra one") && all.contains("Zebra two"),
+        "{all}"
+    );
+    assert!(!all.contains("ready"), "{all}");
+    let filtered = m
+        .ok(
+            "search",
+            json!({"query": "", "refinement": "ready", "include_done": true}),
+        )
+        .await;
+    assert!(!filtered.contains("Zebra"), "{filtered}");
+
+    m.ok("set_status", json!({"ids": [done], "status": "open"}))
+        .await;
+    let back = m.ok("get", json!({"id": done})).await;
+    assert!(back.contains("bug ready"), "{back}");
+    server.shutdown().await;
+}
+
+/// The tracked mark: set on add (top level and nested) and by update, shown as a flag and as
+/// "Tracked since" in the user's time zone, found by search, cleared by update, and logged.
+/// It changes nothing about status or priority.
+#[tokio::test]
+async fn tracked_mark_is_set_shown_found_and_cleared() {
+    let dir = temp_dir("tracked");
+    let path = dir.join("spokes.db");
+    let server = start_tz(&path, chrono_tz::Pacific::Auckland).await;
+    let m = Mcp::new(server.addr);
+
+    let text = m
+        .ok(
+            "add",
+            json!({"title": "Zebra epic", "tracked": true, "children": [
+                {"title": "Zebra kid", "tracked": true}, {"title": "Zebra plain"}]}),
+        )
+        .await;
+    let epic = first_id(&text);
+    let find = |q: &str| json!({"query": q, "tracked": true});
+    let found = m.ok("search", find("")).await;
+    assert!(
+        found.contains("Zebra epic") && found.contains("Zebra kid"),
+        "{found}"
+    );
+    assert!(!found.contains("Zebra plain"), "{found}");
+    assert!(found.contains(" tracked "), "{found}");
+    let found = m.ok("search", find("zebra")).await;
+    assert!(
+        found.contains("Zebra epic") && !found.contains("Zebra plain"),
+        "{found}"
+    );
+
+    // Another node, tracked by update; tracking twice keeps the first time.
+    let other = first_id(&m.ok("add", json!({"title": "Zebra other"})).await);
+    let reply = m.ok("update", json!({"id": other, "tracked": true})).await;
+    assert!(reply.ends_with("(tracked)"), "{reply}");
+    let n: i64 = other.trim_start_matches("SPOKE-").parse().unwrap();
+    // 2026-11-27 23:30 UTC is 2026-11-28 12:30 in Auckland (UTC+13).
+    db(&path)
+        .execute(
+            "UPDATE nodes SET tracked_at = '2026-11-27T23:30:00Z' WHERE id = ?1",
+            [n],
+        )
+        .unwrap();
+    m.ok("update", json!({"id": other, "tracked": true})).await;
+    let got = m.ok("get", json!({"id": other})).await;
+    assert!(got.contains("Tracked since 2026-11-28"), "{got}");
+    assert!(got.lines().next().unwrap().contains(" tracked "), "{got}");
+    let outline = m.ok("get", json!({"id": epic})).await;
+    assert!(
+        outline.contains("Zebra kid") && outline.contains("tracked"),
+        "{outline}"
+    );
+    assert!(
+        !m.ok("get", json!({"id": "SPOKE-1"}))
+            .await
+            .contains("Tracked since"),
+    );
+
+    // Cleared, and logged in the node's events.
+    let reply = m.ok("update", json!({"id": other, "tracked": false})).await;
+    assert!(reply.ends_with("(untracked)"), "{reply}");
+    let found = m.ok("search", find("")).await;
+    assert!(!found.contains("Zebra other"), "{found}");
+    let got = m.ok("get", json!({"id": other})).await;
+    assert!(
+        !got.contains("Tracked since") && !got.contains(" tracked "),
+        "{got}"
+    );
+    let ev: Vec<String> = events(&db(&path), &other)
+        .into_iter()
+        .filter(|e| e.0 == "updated")
+        .map(|e| e.2)
+        .collect();
+    assert_eq!(ev, vec!["tracked", "tracked", "untracked"]);
+    server.shutdown().await;
+}
+
+/// Unfinished work never ends up under a done or dropped node (SPOKE-345): closing over
+/// it, reopening, adding and moving beneath closed work are all refused, hints on or off.
+#[tokio::test]
+async fn closing_over_unfinished_work_is_refused_over_http() {
+    let dir = temp_dir("close-guard");
+    let server = start_with(&dir.join("spokes.db"), chrono_tz::UTC, false).await;
+    let mcp = Mcp::new(server.addr);
+
+    let plan = add_node(
+        &mcp,
+        json!({"title": "Plan", "children": [
+            {"title": "Map", "children": [{"title": "Draw"}]}, {"title": "Write"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": plan, "depth": 2})).await;
+    let map = first_id(line_with(&g, "Map"));
+    let draw = first_id(line_with(&g, "Draw"));
+    let write = first_id(line_with(&g, "Write"));
+
+    for status in ["done", "dropped"] {
+        let e = err(&mcp, "set_status", json!({"ids": [plan], "status": status})).await;
+        assert!(
+            e.contains(&format!(
+                "3 unfinished under it: {map} Map, {draw} Draw, {write} Write."
+            )),
+            "{e}"
+        );
+    }
+    let g = mcp.ok("get", json!({"id": plan})).await;
+    assert!(g.starts_with(&format!("{plan} task (0/2)")), "{g}");
+
+    // The whole branch closes in one call, parent first or not.
+    mcp.ok(
+        "set_status",
+        json!({"ids": [plan, map, draw, write], "status": "done"}),
+    )
+    .await;
+    let e = err(&mcp, "set_status", json!({"ids": [draw], "status": "open"})).await;
+    assert!(
+        e.contains(&format!("Pass {plan}, {map} in this same call")),
+        "{e}"
+    );
+    let e = err(&mcp, "add", json!({"parent": plan, "title": "More"})).await;
+    assert!(e.contains("is done"), "{e}");
+    let loose = add_node(&mcp, json!({"title": "Loose"})).await;
+    let e = err(&mcp, "move", json!({"id": loose, "parent": map})).await;
+    assert!(e.contains("is done"), "{e}");
+    mcp.ok(
+        "set_status",
+        json!({"ids": [draw, map, plan], "status": "open"}),
+    )
+    .await;
+
+    let out = mcp.ok("search", json!({"state": "under_closed"})).await;
+    assert!(
+        out.starts_with("No matches for state under_closed."),
+        "{out}"
+    );
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Too much under a node for one call: the search calls the refusal names are run here,
+/// and between them they must list everything it refused over.
+#[tokio::test]
+async fn a_huge_refusal_names_search_calls_that_list_everything() {
+    let dir = temp_dir("close-guard-huge");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let children: Vec<Value> = (0..120)
+        .map(|i| json!({"title": format!("Part {i}")}))
+        .collect();
+    let plan = add_node(&mcp, json!({"title": "Plan", "children": children})).await;
+    let g = mcp.ok("get", json!({"id": plan})).await;
+    let held = first_id(line_with(&g, "Part 0"));
+    let asked = first_id(line_with(&g, "Part 1"));
+    mcp.ok("claim", json!({"id": held, "agent": "blue"})).await;
+    mcp.ok(
+        "ask",
+        json!({"id": asked, "agent": "green", "question": "Which one?"}),
+    )
+    .await;
+
+    let e = err(
+        &mcp,
+        "set_status",
+        json!({"ids": [plan], "status": "done", "agent": "red"}),
+    )
+    .await;
+    assert!(
+        e.contains(&format!(
+            "Held right now: {held} claimed by blue, {asked} waiting on the user (asked by green)."
+        )),
+        "{e}"
+    );
+    assert!(
+        e.contains(&format!(
+            "search with scope {plan} once with state open, once with in_progress and once with waiting."
+        )),
+        "{e}"
+    );
+
+    let mut found = std::collections::BTreeSet::new();
+    for state in ["open", "in_progress", "waiting"] {
+        let mut offset = 0;
+        loop {
+            let out = mcp
+                .ok(
+                    "search",
+                    json!({"scope": plan, "state": state, "limit": 50, "offset": offset}),
+                )
+                .await;
+            found.extend(result_ids(&out));
+            if !out.contains("Pass offset:") {
+                break;
+            }
+            offset += 50;
+        }
+    }
+    // All 120 parts, and not the plan itself.
+    let parts: std::collections::BTreeSet<String> = (1..=120)
+        .map(|i| {
+            let n: i64 = plan.trim_start_matches("SPOKE-").parse().unwrap();
+            format!("SPOKE-{}", n + i)
+        })
+        .collect();
+    assert_eq!(found, parts);
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `add` says which step starts a plan, flags a task left under the root, and names new
+/// tasks without aliases (SPOKE-1079). Silent for a placed node with aliases.
+#[tokio::test]
+async fn add_hints_at_loose_ends_over_http() {
+    let dir = temp_dir("hint-add");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let home = mcp
+        .ok(
+            "add",
+            json!({"title": "Home", "kind": "area", "aliases": ["house", "flat"], "agent": "t"}),
+        )
+        .await;
+    assert!(!home.contains("Next: "), "{home}");
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": 2, "title": "Paint", "aliases": ["walls", "painting"], "agent": "t"}),
+        )
+        .await;
+    assert!(!out.contains("Next: "), "{out}");
+
+    let out = mcp
+        .ok(
+            "add",
+            json!({"title": "Move", "ordered": true, "agent": "t", "children": [
+                {"title": "Pack", "aliases": ["boxes", "packing"]}, {"title": "Drive"}]}),
+        )
+        .await;
+    assert!(
+        out.ends_with(
+            "\nNext: The first step is SPOKE-5 Pack. SPOKE-4 is directly under the root; move it if it belongs in an area. No aliases on SPOKE-4, SPOKE-6: add 2 to 5 each with update so search finds them."
+        ),
+        "{out}"
+    );
+
+    let out = mcp
+        .ok("add", json!({"parent": 2, "title": "Mop", "agent": "t"}))
+        .await;
+    assert!(
+        out.ends_with(
+            "\nNext: No aliases on SPOKE-7: add 2 to 5 each with update so search finds it."
+        ),
+        "{out}"
+    );
+    // No agent label: the hint asks for one (SPOKE-266).
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": 2, "title": "Dust", "aliases": ["dusting", "shelves"]}),
+        )
+        .await;
+    assert!(
+        out.ends_with(
+            "\nNext: Pass agent (your label, the same all session) on writes, so the creator is recorded."
+        ),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `claim` points at the user's own words when nothing else in the reply does, and a
+/// refusal says where other work is (SPOKE-1079).
+#[tokio::test]
+async fn claim_hints_at_source_and_at_other_work_over_http() {
+    let dir = temp_dir("hint-claim");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let idea = add_node(&mcp, json!({"title": "Idea", "source": "make it so"})).await;
+    let out = mcp.ok("claim", json!({"id": idea, "agent": "w1"})).await;
+    assert!(
+        out.ends_with(&format!(
+            "\nNext: {idea} has the user's own words: read them (get notes: true) before starting."
+        )),
+        "{out}"
+    );
+    // A renewal says nothing; under the root a refusal points at plain next.
+    let out = mcp.ok("claim", json!({"id": idea, "agent": "w1"})).await;
+    assert!(!out.contains("Next: "), "{out}");
+    let (out, failed) = mcp.call("claim", json!({"id": idea, "agent": "w2"})).await;
+    assert!(failed, "{out}");
+    assert!(
+        out.ends_with("\nNext: Call next to find other open work."),
+        "{out}"
+    );
+
+    // A parent whose only other task is deferred is not worth pointing at.
+    let bag = add_node(
+        &mcp,
+        json!({"title": "Chores", "children": [
+            {"title": "Dishes"}, {"title": "Gutters", "defer_until": "2999-01-01"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": bag})).await;
+    let dishes = first_id(line_with(&g, "Dishes"));
+    mcp.ok("claim", json!({"id": dishes, "agent": "w1"})).await;
+    let (out, failed) = mcp
+        .call("claim", json!({"id": dishes, "agent": "w2"}))
+        .await;
+    assert!(failed, "{out}");
+    assert!(
+        out.ends_with("\nNext: Call next to find other open work."),
+        "{out}"
+    );
+
+    // A held step of an ordered parent is refused with plain next: the later steps wait
+    // for it, so the parent has nothing else to offer.
+    let plan = add_node(
+        &mcp,
+        json!({"title": "Deploy", "ordered": true,
+               "children": [{"title": "Map"}, {"title": "Write"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": plan})).await;
+    let map = first_id(line_with(&g, "Map"));
+    mcp.ok("claim", json!({"id": map, "agent": "w1"})).await;
+    let (out, failed) = mcp.call("claim", json!({"id": map, "agent": "w2"})).await;
+    assert!(failed, "{out}");
+    assert!(
+        out.ends_with("\nNext: Call next to find other open work."),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An orchestrator can claim a project after a worker has taken a step in it, and the
+/// reply names what other agents hold beneath it, at any depth (SPOKE-551).
+#[tokio::test]
+async fn claim_a_parent_while_workers_hold_work_beneath_it_over_http() {
+    let dir = temp_dir("claim-nested");
+    let path = dir.join("spokes.db");
+    let server = start(&path).await;
+    let mcp = Mcp::new(server.addr);
+
+    // 2 Ladder; 3 Phase with 4 Deep; 5 One, 6 Two, 7 Three, 8 Lapsed, 9 Free.
+    add_node(
+        &mcp,
+        json!({"title": "Ladder", "children": [
+            {"title": "Phase", "children": [{"title": "Deep"}]},
+            {"title": "One"}, {"title": "Two"}, {"title": "Three"},
+            {"title": "Lapsed"}, {"title": "Free"}]}),
+    )
+    .await;
+    mcp.ok("claim", json!({"id": 4, "agent": "w-deep"})).await;
+
+    // One holder, two levels down.
+    let c = mcp.ok("claim", json!({"id": 2, "agent": "orch"})).await;
+    assert!(
+        c.starts_with("Claimed SPOKE-2 Ladder for orch until "),
+        "{c}"
+    );
+    assert!(
+        c.contains(
+            " Other agents hold work under it, which stays theirs: SPOKE-4 Deep (w-deep, until "
+        ),
+        "{c}"
+    );
+    // The worker's claim is untouched and the project is now the orchestrator's.
+    let g = mcp.ok("get", json!({"id": 4})).await;
+    assert!(g.contains("\nclaimed by w-deep until "), "{g}");
+    let g = mcp.ok("get", json!({"id": 2})).await;
+    assert!(g.contains("\nclaimed by orch until "), "{g}");
+    // Workers go on claiming inside it.
+    for (id, agent) in [(5, "w1"), (6, "w2"), (7, "w3"), (8, "gone")] {
+        mcp.ok("claim", json!({"id": id, "agent": agent})).await;
+    }
+    db(&path)
+        .execute(
+            "UPDATE nodes SET claim_expires = '2000-01-01T00:00:00Z' WHERE id = 8",
+            [],
+        )
+        .unwrap();
+
+    // A renewal repeats it: three are named, the rest counted, a lapsed claim and the
+    // caller's own claim are not listed.
+    mcp.ok("claim", json!({"id": 9, "agent": "orch"})).await;
+    let c = mcp.ok("claim", json!({"id": 2, "agent": "orch"})).await;
+    assert!(
+        c.starts_with("Renewed SPOKE-2 Ladder for orch until "),
+        "{c}"
+    );
+    for held in [
+        "SPOKE-4 Deep (w-deep, ",
+        "SPOKE-5 One (w1, ",
+        "SPOKE-6 Two (w2, ",
+    ] {
+        assert!(c.contains(held), "{held}: {c}");
+    }
+    assert!(c.contains("), +1 more."), "{c}");
+    assert!(!c.contains("Lapsed") && !c.contains("Free"), "{c}");
+
+    // The same node is still one agent's: a second claim on the project is refused.
+    let e = err(&mcp, "claim", json!({"id": 2, "agent": "other"})).await;
+    assert!(e.starts_with("SPOKE-2 is claimed by orch until "), "{e}");
+
+    // A parent with nobody else beneath it says nothing about it.
+    let c = mcp.ok("claim", json!({"id": 3, "agent": "w-deep"})).await;
+    assert!(!c.contains("Other agents hold"), "{c}");
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Releasing with nothing written down asks for a hand-off note (SPOKE-1079).
+#[tokio::test]
+async fn release_without_a_note_asks_for_one_over_http() {
+    let dir = temp_dir("hint-release");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+    let task = add_node(&mcp, json!({"title": "Task", "notes": "The plan."})).await;
+    let hint = format!(
+        "\nNext: No note says where {task} got to. Add one with update notes_append so the next agent can pick it up."
+    );
+
+    // Notes from before the claim are not a hand-off, even after a renewal.
+    mcp.ok("claim", json!({"id": task, "agent": "w1"})).await;
+    mcp.ok("claim", json!({"id": task, "agent": "w1"})).await;
+    let out = mcp.ok("release", json!({"id": task, "agent": "w1"})).await;
+    assert!(out.ends_with(&hint), "{out}");
+
+    // Notes written during the claim are, even if the claim was renewed afterwards.
+    mcp.ok("claim", json!({"id": task, "agent": "w1"})).await;
+    mcp.ok(
+        "update",
+        json!({"id": task, "notes_append": "Half way.", "agent": "w1"}),
+    )
+    .await;
+    mcp.ok("claim", json!({"id": task, "agent": "w1"})).await;
+    let out = mcp.ok("release", json!({"id": task, "agent": "w1"})).await;
+    assert!(!out.contains("Next: "), "{out}");
+
+    // So is a note passed to release.
+    mcp.ok("claim", json!({"id": task, "agent": "w1"})).await;
+    let out = mcp
+        .ok(
+            "release",
+            json!({"id": task, "agent": "w1", "note": "Blocked on the VPS."}),
+        )
+        .await;
+    assert!(!out.contains("Next: "), "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `ask` says how to record the user's reply (SPOKE-1079).
+#[tokio::test]
+async fn ask_hints_to_record_the_reply_over_http() {
+    let dir = temp_dir("hint-ask");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+    let task = add_node(&mcp, json!({"title": "Install"})).await;
+    let out = mcp
+        .ok(
+            "ask",
+            json!({"id": task, "agent": "w1", "question": "D: or E:?"}),
+        )
+        .await;
+    assert!(
+        out.ends_with(&format!(
+            "\nNext: When the user replies, record it with answer on {task}."
+        )),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `answer` says to claim the task before continuing (SPOKE-1079).
+#[tokio::test]
+async fn answer_hints_to_claim_before_continuing_over_http() {
+    let dir = temp_dir("hint-answer");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+    let task = add_node(&mcp, json!({"title": "Install"})).await;
+    mcp.ok(
+        "ask",
+        json!({"id": task, "agent": "w1", "question": "D: or E:?"}),
+    )
+    .await;
+    let out = mcp.ok("answer", json!({"id": task, "text": "E:"})).await;
+    assert!(
+        out.ends_with(&format!("\nNext: Claim {task} before continuing the work.")),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `move` speaks up when an ordered parent's next step changes or a task is left with no
+/// unfinished steps (SPOKE-1079).
+#[tokio::test]
+async fn move_hints_at_a_changed_next_step_over_http() {
+    let dir = temp_dir("hint-move");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let plan = add_node(
+        &mcp,
+        json!({"title": "Plan", "ordered": true,
+               "children": [{"title": "One"}, {"title": "Two"}, {"title": "Three"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": plan})).await;
+    let one = first_id(line_with(&g, "One"));
+    let two = first_id(line_with(&g, "Two"));
+    let three = first_id(line_with(&g, "Three"));
+
+    // Reordering behind the next step changes nothing to act on.
+    let out = mcp.ok("move", json!({"id": three, "before": two})).await;
+    assert!(!out.contains("Next: "), "{out}");
+    let out = mcp.ok("move", json!({"id": two, "before": one})).await;
+    assert!(
+        out.ends_with(&format!(
+            "\nNext: The next step of {plan} Plan is now {two} Two."
+        )),
+        "{out}"
+    );
+
+    // Moving the last unfinished child out leaves the old parent finished.
+    let bag = add_node(
+        &mcp,
+        json!({"title": "Bag", "children": [{"title": "Done bit"}, {"title": "Open bit"}]}),
+    )
+    .await;
+    let g = mcp.ok("get", json!({"id": bag})).await;
+    let done = first_id(line_with(&g, "Done bit"));
+    let open = first_id(line_with(&g, "Open bit"));
+    mcp.ok("set_status", json!({"ids": [done], "status": "done"}))
+        .await;
+    let out = mcp.ok("move", json!({"id": open, "parent": plan})).await;
+    assert!(
+        out.ends_with(&format!(
+            "\nNext: All steps of {bag} Bag are done. If it is finished too, mark it done with set_status."
+        )),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sets one column of a node directly, to age a lease or a node without waiting.
+fn set_column(path: &Path, id: &str, column: &str, value: &str) {
+    let n: i64 = id.trim_start_matches("SPOKE-").parse().unwrap();
+    db(path)
+        .execute(
+            &format!("UPDATE nodes SET {column} = ?1 WHERE id = ?2"),
+            rusqlite::params![value, n],
+        )
+        .unwrap();
+}
+
+/// The ids on the result lines of a `search` reply, sorted.
+fn result_ids(out: &str) -> Vec<String> {
+    let mut ids: Vec<String> = out
+        .lines()
+        .filter(|l| l.starts_with("  SPOKE-"))
+        .map(first_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn sorted(ids: &[&String]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|s| (*s).clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// SPOKE-1029: one `search` call lists leftover work by state under a scope, including
+/// what `next` hides under a held or waiting parent.
+#[tokio::test]
+async fn search_lists_work_by_state_over_http() {
+    let dir = temp_dir("by-state");
+    let path = dir.join("spokes.db");
+    let server = start(&path).await;
+    let mcp = Mcp::new(server.addr);
+
+    let area = add_node(&mcp, json!({"title": "Home", "kind": "area"})).await;
+    let task = |title: &str, parent: &str| json!({"title": title, "parent": parent});
+    let held = add_node(&mcp, task("Held project", &area)).await;
+    let dead = add_node(&mcp, task("Dead step", &held)).await;
+    let asked_in_held = add_node(&mcp, task("Question in held", &held)).await;
+    let blocked = add_node(&mcp, task("Waiting project", &area)).await;
+    let asked_in_blocked = add_node(&mcp, task("Question in waiting", &blocked)).await;
+
+    mcp.ok("claim", json!({"id": held, "agent": "opus"})).await;
+    mcp.ok("claim", json!({"id": dead, "agent": "sonnet-1"}))
+        .await;
+    set_column(&path, &dead, "claim_expires", &ts_ago(120));
+    for (id, q) in [
+        (&asked_in_held, "Which disk?"),
+        (&blocked, "Go ahead?"),
+        (&asked_in_blocked, "Which\nvault?"),
+    ] {
+        mcp.ok("ask", json!({"id": id, "agent": "sonnet-2", "question": q}))
+            .await;
+    }
+
+    // Stalled claims show under a held parent; the holder and the expiry are named.
+    let out = mcp.ok("search", json!({"state": "stalled"})).await;
+    assert!(out.starts_with("1 match for state stalled:"), "{out}");
+    assert_eq!(result_ids(&out), sorted(&[&dead]), "{out}");
+    assert!(
+        line_with(&out, "Dead step").ends_with("(claim by sonnet-1 expired 2h ago)"),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .last()
+            .unwrap()
+            .starts_with("Next: To take over a stalled task, claim it"),
+        "{out}"
+    );
+
+    // `status` is accepted as another name, and values are read loosely.
+    let out = mcp.ok("search", json!({"status": " Claimed "})).await;
+    assert_eq!(result_ids(&out), sorted(&[&held]), "{out}");
+    assert!(
+        line_with(&out, "Held project").contains("(held by opus until "),
+        "{out}"
+    );
+    assert!(!out.contains("Next: "), "{out}");
+
+    let out = mcp.ok("search", json!({"state": "in_progress"})).await;
+    assert_eq!(result_ids(&out), sorted(&[&held, &dead]), "{out}");
+
+    // Questions show under held and waiting parents alike, with their text.
+    let out = mcp.ok("search", json!({"state": "waiting"})).await;
+    assert_eq!(
+        result_ids(&out),
+        sorted(&[&asked_in_held, &blocked, &asked_in_blocked]),
+        "{out}"
+    );
+    assert!(
+        line_with(&out, "Question in waiting").ends_with("(sonnet-2 asked: \"Which vault?\")"),
+        "{out}"
+    );
+
+    // claimed_by lists everything one label holds, alone or with a state.
+    let out = mcp.ok("search", json!({"claimed_by": "sonnet-1"})).await;
+    assert!(out.starts_with("1 match for claimed by sonnet-1:"), "{out}");
+    assert_eq!(result_ids(&out), sorted(&[&dead]), "{out}");
+    let out = mcp
+        .ok(
+            "search",
+            json!({"claimed_by": "sonnet-2", "state": "waiting", "scope": blocked}),
+        )
+        .await;
+    assert_eq!(result_ids(&out), sorted(&[&asked_in_blocked]), "{out}");
+    let out = mcp
+        .ok("search", json!({"claimed_by": "opus", "state": "stalled"}))
+        .await;
+    assert!(
+        out.starts_with("No matches for state stalled, claimed by opus."),
+        "{out}"
+    );
+
+    // Open means nobody holds it: areas never count.
+    let out = mcp
+        .ok("search", json!({"query": "", "state": "open"}))
+        .await;
+    assert!(out.starts_with("No matches for state open."), "{out}");
+
+    // Keywords combine with a state, and the line still says who holds it.
+    let out = mcp
+        .ok("search", json!({"query": "step", "state": "in_progress"}))
+        .await;
+    assert_eq!(result_ids(&out), sorted(&[&dead]), "{out}");
+    assert!(out.contains("claim by sonnet-1 expired"), "{out}");
+    // Without these filters, search lines are as before.
+    let out = mcp.ok("search", json!({"query": "step"})).await;
+    assert!(
+        !out.contains("sonnet-1") && !out.contains("Next: "),
+        "{out}"
+    );
+
+    // Paging works on a listing.
+    let out = mcp
+        .ok("search", json!({"state": "waiting", "limit": 2}))
+        .await;
+    assert!(out.contains("(+1 more matches. Pass offset: 2"), "{out}");
+
+    for (args, fragment) in [
+        (json!({"state": "stuck"}), "children_done"),
+        (json!({"state": "done"}), "include_done: true"),
+        (
+            json!({"claimed_by": "  "}),
+            "claimed_by needs an agent label",
+        ),
+        (json!({"untouched_days": 0}), "untouched_days must be 1 to"),
+        (json!({}), "query has no words"),
+    ] {
+        let e = err(&mcp, "search", args).await;
+        assert!(e.contains(fragment), "{e}");
+    }
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// SPOKE-1029: parents left open after their subtasks closed, tasks nobody has touched,
+/// and unfinished work under a closed node.
+#[tokio::test]
+async fn search_lists_finished_parents_and_untouched_tasks_over_http() {
+    let dir = temp_dir("left-open");
+    let path = dir.join("spokes.db");
+    let server = start(&path).await;
+    let mcp = Mcp::new(server.addr);
+
+    let area = add_node(&mcp, json!({"title": "Home", "kind": "area"})).await;
+    let task = |title: &str, parent: &str| json!({"title": title, "parent": parent});
+    let finished = add_node(&mcp, task("Finished project", &area)).await;
+    let f1 = add_node(&mcp, task("F one", &finished)).await;
+    let f2 = add_node(&mcp, task("F two", &finished)).await;
+    let half = add_node(&mcp, task("Half project", &area)).await;
+    let h1 = add_node(&mcp, task("H one", &half)).await;
+    add_node(&mcp, task("H two", &half)).await;
+    // All subtasks dropped: nothing was finished, so it is not offered as finished.
+    let abandoned = add_node(&mcp, task("Abandoned project", &area)).await;
+    let a1 = add_node(&mcp, task("A one", &abandoned)).await;
+    // A done step with an open one hidden beneath it: still unfinished work.
+    let deep = add_node(&mcp, task("Deep project", &area)).await;
+    let mid = add_node(&mcp, task("Mid step", &deep)).await;
+    let buried = add_node(&mcp, task("Buried step", &mid)).await;
+    // An area with only done children never finishes.
+    let shed = add_node(&mcp, json!({"title": "Shed", "kind": "area"})).await;
+    let s1 = add_node(&mcp, task("S one", &shed)).await;
+
+    mcp.ok("set_status", json!({"ids": [f1, h1, s1], "status": "done"}))
+        .await;
+    // Only data from before the close rule has work under a closed node.
+    set_column(&path, &mid, "status", "done");
+    mcp.ok("set_status", json!({"ids": [f2, a1], "status": "dropped"}))
+        .await;
+
+    let out = mcp.ok("search", json!({"state": "children_done"})).await;
+    assert!(out.starts_with("1 match for state children_done:"), "{out}");
+    assert_eq!(result_ids(&out), sorted(&[&finished]), "{out}");
+    assert_eq!(
+        out.lines().last().unwrap(),
+        "Next: Check the work is really finished before you mark it done with set_status.",
+        "{out}"
+    );
+
+    // Open work under a closed node is counted and reachable with include_done.
+    let out = mcp
+        .ok("search", json!({"state": "open", "scope": deep}))
+        .await;
+    assert!(out.starts_with("No matches for state open."), "{out}");
+    assert!(
+        out.contains("(1 more under done or dropped nodes; pass include_done: true"),
+        "{out}"
+    );
+    let out = mcp
+        .ok(
+            "search",
+            json!({"state": "open", "scope": deep, "include_done": true}),
+        )
+        .await;
+    assert_eq!(result_ids(&out), sorted(&[&buried]), "{out}");
+
+    // under_closed lists exactly that work, wherever it is, and says what hides it.
+    let out = mcp.ok("search", json!({"state": "under_closed"})).await;
+    assert!(out.starts_with("1 match for state under_closed:"), "{out}");
+    assert_eq!(result_ids(&out), sorted(&[&buried]), "{out}");
+    assert!(
+        line_with(&out, "Buried step").ends_with(&format!("(under done {mid})")),
+        "{out}"
+    );
+
+    // Untouched: only old unfinished tasks, oldest first; deferred ones are left out.
+    set_column(&path, &half, "touched_at", &ts_ago(60 * 24 * 10));
+    set_column(&path, &abandoned, "touched_at", &ts_ago(60 * 24 * 40));
+    set_column(&path, &finished, "touched_at", &ts_ago(60 * 24 * 40));
+    set_column(&path, &finished, "defer_until", "2099-01-01");
+    set_column(&path, &f1, "touched_at", &ts_ago(60 * 24 * 40));
+    set_column(&path, &area, "touched_at", &ts_ago(60 * 24 * 40));
+    let out = mcp.ok("search", json!({"untouched_days": 7})).await;
+    assert!(out.starts_with("2 matches for untouched 7+ days:"), "{out}");
+    assert!(
+        pos(&out, "Abandoned project") < pos(&out, "Half project"),
+        "{out}"
+    );
+    assert!(
+        line_with(&out, "Half project").ends_with("(untouched 10d)"),
+        "{out}"
+    );
+    let out = mcp.ok("search", json!({"untouched_days": "30"})).await;
+    assert_eq!(result_ids(&out), sorted(&[&abandoned]), "{out}");
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Duplicate protection (SPOKE-260): the original scenario (a second agent-feedback area
+/// under the same parent) is refused, also when spelled differently, and the refusal
+/// names the existing node and writes nothing. The same title under another parent, or
+/// next to a finished sibling, is allowed and flagged in the reply.
+#[tokio::test]
+async fn duplicate_siblings_are_refused_over_http() {
+    let dir = temp_dir("dupes");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let spokes = add_node(
+        &mcp,
+        json!({"title": "Spokes", "kind": "area", "agent": "t"}),
+    )
+    .await;
+    let view = add_node(
+        &mcp,
+        json!({"title": "Spokes View", "kind": "area", "agent": "t"}),
+    )
+    .await;
+    let fb = add_node(
+        &mcp,
+        json!({"parent": spokes, "title": "agent-feedback", "kind": "area", "agent": "t"}),
+    )
+    .await;
+
+    for title in ["agent-feedback", "Agent Feedback", "  agentfeedback  "] {
+        let e = err(
+            &mcp,
+            "add",
+            json!({"parent": spokes, "title": title, "kind": "area", "agent": "t"}),
+        )
+        .await;
+        assert!(
+            e.starts_with(&format!(
+                "{spokes} Spokes already has {fb} agent-feedback (open)"
+            )),
+            "{e}"
+        );
+        assert!(e.contains("nothing was changed"), "{e}");
+    }
+    let count = mcp
+        .ok("search", json!({"query": "agent feedback", "match": "any"}))
+        .await;
+    assert_eq!(count.matches("agent-feedback").count(), 1, "{count}");
+
+    // Another parent: allowed, and the reply points at the one that exists.
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": view, "title": "Agent feedback", "kind": "area", "agent": "t"}),
+        )
+        .await;
+    let other = first_id(&out);
+    assert!(
+        out.contains(&format!(
+            "\nPossible duplicates of {other}: {fb} agent-feedback (same title, under {spokes})."
+        )),
+        "{out}"
+    );
+
+    // A finished sibling never blocks; the reply says it could be reopened instead.
+    let old = add_node(
+        &mcp,
+        json!({"parent": spokes, "title": "Release 1.0", "agent": "t"}),
+    )
+    .await;
+    mcp.ok(
+        "set_status",
+        json!({"ids": [old], "status": "done", "agent": "t"}),
+    )
+    .await;
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": spokes, "title": "release 1.0", "agent": "t"}),
+        )
+        .await;
+    let again = first_id(&out);
+    assert!(
+        out.contains(&format!("{old} Release 1.0 (done, same title, same parent")),
+        "{out}"
+    );
+    // ...and reopening it next to the new one still works (status is never blocked).
+    mcp.ok(
+        "set_status",
+        json!({"ids": [old], "status": "open", "agent": "t"}),
+    )
+    .await;
+    let _ = again;
+
+    // Aliases and mostly-the-same words are flagged, not refused.
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": view, "title": "Feedback inbox", "aliases": ["agent feedback"], "agent": "t"}),
+        )
+        .await;
+    assert!(out.contains("(alias match"), "{out}");
+    add_node(
+        &mcp,
+        json!({"parent": spokes, "title": "Warn about likely duplicate nodes", "agent": "t"}),
+    )
+    .await;
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": view, "title": "Warn about likely duplicate nodes on add", "agent": "t"}),
+        )
+        .await;
+    assert!(out.contains("(similar title"), "{out}");
+    // A short title inside a long one is flagged too.
+    let long = add_node(
+        &mcp,
+        json!({"parent": spokes, "title": "Say which Spokes instance a call hit (live vs a test copy): label in replies or a whoami tool", "agent": "t"}),
+    )
+    .await;
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": view, "title": "Say which Spokes instance a call hit", "agent": "t"}),
+        )
+        .await;
+    assert!(out.contains(&format!("{long} Say which")), "{out}");
+    // Unrelated titles get no line.
+    let out = mcp
+        .ok(
+            "add",
+            json!({"parent": view, "title": "Buy groceries", "agent": "t"}),
+        )
+        .await;
+    assert!(!out.contains("Possible duplicates"), "{out}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two children of one add with the same title are refused and nothing is written; move
+/// and update title are refused when they would make a duplicate, and allowed otherwise.
+#[tokio::test]
+async fn duplicate_checks_cover_plans_moves_and_renames_over_http() {
+    let dir = temp_dir("dupes-more");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let e = err(
+        &mcp,
+        "add",
+        json!({"title": "Plan", "agent": "t", "children": [
+            {"title": "Write tests"}, {"title": "Ship"}, {"title": "write-tests"}]}),
+    )
+    .await;
+    assert!(
+        e.starts_with("children[0] (\"Write tests\") and children[2] (\"write-tests\") have the same title under \"Plan\""),
+        "{e}"
+    );
+    let e = err(
+        &mcp,
+        "add",
+        json!({"title": "Plan", "agent": "t", "children": [
+            {"title": "Step", "children": [{"title": "a"}, {"title": "A"}]}]}),
+    )
+    .await;
+    assert!(
+        e.starts_with("children[0].children[0] (\"a\") and children[0].children[1]"),
+        "{e}"
+    );
+    let recent = mcp.ok("recent", json!({})).await;
+    assert!(!recent.contains("Plan"), "{recent}");
+
+    let a = add_node(&mcp, json!({"title": "A", "kind": "area", "agent": "t"})).await;
+    let b = add_node(&mcp, json!({"title": "B", "kind": "area", "agent": "t"})).await;
+    let in_a = add_node(&mcp, json!({"parent": a, "title": "Backup", "agent": "t"})).await;
+    let in_b = add_node(&mcp, json!({"parent": b, "title": "backup!", "agent": "t"})).await;
+    let other = add_node(&mcp, json!({"parent": a, "title": "Restore", "agent": "t"})).await;
+
+    let e = err(&mcp, "move", json!({"id": in_b, "parent": a, "agent": "t"})).await;
+    assert!(
+        e.starts_with(&format!(
+            "{a} A already has {in_a} Backup (open) with \"Backup\", the same title"
+        )),
+        "{e}"
+    );
+    let e = err(
+        &mcp,
+        "update",
+        json!({"id": other, "title": "BACKUP", "agent": "t"}),
+    )
+    .await;
+    assert!(
+        e.starts_with(&format!("{a} A already has {in_a} Backup (open)")),
+        "{e}"
+    );
+    let got = mcp.ok("get", json!({"id": other})).await;
+    assert!(got.contains("Restore"), "{got}");
+
+    // Renaming a node to its own title (different case) and reordering are fine.
+    mcp.ok(
+        "update",
+        json!({"id": in_a, "title": "backup", "agent": "t"}),
+    )
+    .await;
+    mcp.ok("move", json!({"id": other, "before": in_a, "agent": "t"}))
+        .await;
+    // A finished node can move next to a same-title sibling; it blocks nothing.
+    mcp.ok(
+        "set_status",
+        json!({"ids": [in_b], "status": "dropped", "agent": "t"}),
+    )
+    .await;
+    mcp.ok("move", json!({"id": in_b, "parent": a, "agent": "t"}))
+        .await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two agents adding the same node at the same moment: exactly one wins (the race that
+/// a search beforehand cannot catch).
+#[tokio::test]
+async fn concurrent_duplicate_adds_leave_one_node_over_http() {
+    let dir = temp_dir("dupes-race");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+    let p = add_node(&mcp, json!({"title": "P", "kind": "area", "agent": "t"})).await;
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let mcp = Mcp::new(server.addr);
+        let p = p.clone();
+        set.spawn(async move {
+            mcp.call(
+                "add",
+                json!({"parent": p, "title": "agent-feedback", "kind": "area", "agent": format!("w{i}")}),
+            )
+            .await
+        });
+    }
+    let results = set.join_all().await;
+    let ok = results.iter().filter(|(_, is_error)| !is_error).count();
+    assert_eq!(ok, 1, "{results:?}");
+    let got = mcp.ok("get", json!({"id": p})).await;
+    assert_eq!(got.matches("agent-feedback").count(), 1, "{got}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The duplicate line is information, not a hint: it stays with SPOKES_HINTS=0.
+#[tokio::test]
+async fn duplicate_warning_survives_hints_off_over_http() {
+    let dir = temp_dir("dupes-nohints");
+    let server = start_with(&dir.join("spokes.db"), chrono_tz::UTC, false).await;
+    let mcp = Mcp::new(server.addr);
+    let a = add_node(&mcp, json!({"title": "A", "kind": "area"})).await;
+    let b = add_node(&mcp, json!({"title": "B", "kind": "area"})).await;
+    let x = add_node(&mcp, json!({"parent": a, "title": "Groceries"})).await;
+    let out = mcp
+        .ok("add", json!({"parent": b, "title": "groceries"}))
+        .await;
+    assert!(
+        out.contains(&format!("{x} Groceries (same title, under {a})")),
+        "{out}"
+    );
+    assert!(!out.contains("Next: "), "{out}");
     let _ = std::fs::remove_dir_all(dir);
 }

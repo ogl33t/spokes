@@ -5,13 +5,14 @@
 
 mod add;
 mod claims;
+mod dupes;
 mod focus;
 pub(crate) mod fts;
 mod get;
 mod moves;
 mod next;
 mod recent;
-mod search;
+pub(crate) mod search;
 mod status;
 mod update;
 pub mod view;
@@ -29,10 +30,21 @@ pub use update::update;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::model::{DEFAULT_USER, Node, NodeId, ROOT_ID};
+use crate::model::{DEFAULT_USER, Node, NodeId, ROOT_ID, Status};
 
 /// What a tool call yields: text for the model, or an actionable error message.
 pub type ToolResult = Result<String, String>;
+
+/// Refuses the `stage` argument, so a caller using the old name learns the value was not saved.
+pub(crate) fn refuse_stage(stage: Option<&serde_json::Value>) -> Result<(), String> {
+    match stage {
+        None => Ok(()),
+        Some(_) => Err(
+            "stage was renamed to refinement (idea, brainstormed, understood, planned, ready). Started and finished work is tracked by status. Nothing was changed."
+                .to_string(),
+        ),
+    }
+}
 
 /// Columns for [`Node`], selected from `nodes n`.
 pub(crate) const NODE_COLS: &str = "n.id, n.parent_id, n.position, n.kind, n.ordered, n.title, n.status,
@@ -42,7 +54,8 @@ pub(crate) const NODE_COLS: &str = "n.id, n.parent_id, n.position, n.kind, n.ord
     (SELECT COUNT(*) FROM nodes c WHERE c.parent_id = n.id AND c.status != 'dropped') AS child_total,
     (SELECT COUNT(*) FROM nodes c WHERE c.parent_id = n.id AND c.status = 'done') AS child_done,
     COALESCE((SELECT p.ordered AND p.kind = 'task' FROM nodes p WHERE p.id = n.parent_id), 0) AS is_step,
-    n.answered_at, n.recur, n.work_type, n.stage";
+    n.answered_at, n.recur, (n.source IS NOT NULL) AS has_source, n.work_type, n.refinement,
+    n.tracked_at";
 
 pub(crate) fn node_from_row(r: &Row<'_>) -> rusqlite::Result<Node> {
     let text_enum = |idx: usize, value: String| {
@@ -54,13 +67,16 @@ pub(crate) fn node_from_row(r: &Row<'_>) -> rusqlite::Result<Node> {
     };
     let kind: String = r.get(3)?;
     let status: String = r.get(6)?;
-    let work_type = match r.get::<_, Option<String>>(23)? {
-        Some(v) => Some(v.parse().map_err(|_| text_enum(23, v))?),
-        None => None,
-    };
-    let stage = match r.get::<_, Option<String>>(24)? {
+    let status: Status = status.parse().map_err(|_| text_enum(6, status))?;
+    let work_type = match r.get::<_, Option<String>>(24)? {
         Some(v) => Some(v.parse().map_err(|_| text_enum(24, v))?),
         None => None,
+    };
+    // Refinement says how ready work is to start, so a closed node shows none. The stored
+    // value is kept and comes back if the node is reopened.
+    let refinement = match r.get::<_, Option<String>>(25)? {
+        Some(v) if !status.is_closed() => Some(v.parse().map_err(|_| text_enum(25, v))?),
+        _ => None,
     };
     Ok(Node {
         id: NodeId(r.get(0)?),
@@ -69,7 +85,7 @@ pub(crate) fn node_from_row(r: &Row<'_>) -> rusqlite::Result<Node> {
         kind: kind.parse().map_err(|_| text_enum(3, kind))?,
         ordered: r.get(4)?,
         title: r.get(5)?,
-        status: status.parse().map_err(|_| text_enum(6, status))?,
+        status,
         priority: r.get(7)?,
         due_at: r.get(8)?,
         defer_until: r.get(9)?,
@@ -86,8 +102,10 @@ pub(crate) fn node_from_row(r: &Row<'_>) -> rusqlite::Result<Node> {
         is_step: r.get(20)?,
         answered_at: r.get(21)?,
         recur: r.get(22)?,
+        has_source: r.get(23)?,
         work_type,
-        stage,
+        refinement,
+        tracked_at: r.get(26)?,
     })
 }
 
@@ -151,6 +169,30 @@ pub(crate) fn breadcrumb(ancestors: &[Node]) -> String {
         .map(|a| a.title.as_str())
         .collect::<Vec<_>>()
         .join(" / ")
+}
+
+/// Ancestors shown in a path unless `full_paths` is set (`get` and `search`).
+pub(crate) const SHORT_PATH: usize = 3;
+
+/// Joins ancestor entries (top first, root left out) into a path:
+/// `… / Spokes (SPOKE-5) / agent-feedback (SPOKE-182)`. Only the last
+/// [`SHORT_PATH`] unless `full`; `… / ` in front when some were cut.
+pub(crate) fn join_path(up: &[String], full: bool) -> String {
+    if full || up.len() <= SHORT_PATH {
+        return up.join(" / ");
+    }
+    format!("… / {}", up[up.len() - SHORT_PATH..].join(" / "))
+}
+
+/// The path `get` prints: ancestors below the root, each with its id, cut to
+/// the last [`SHORT_PATH`] unless `full` (the same form as `search`).
+pub(crate) fn path_with_ids(ancestors: &[Node], full: bool) -> String {
+    let up: Vec<String> = ancestors
+        .iter()
+        .filter(|a| a.parent_id.is_some())
+        .map(|a| format!("{} ({})", a.title, a.id))
+        .collect();
+    join_path(&up, full)
 }
 
 /// Sets `touched_at` on the node and every ancestor (activity bubbles up).

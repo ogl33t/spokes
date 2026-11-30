@@ -5,11 +5,14 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::add::{
     AREA_RECUR, MAX_NOTES, clean_aliases, clean_date, clean_notes, clean_priority,
-    clean_recur_change, clean_title, clean_updated, recur_step_error,
+    clean_recur_change, clean_source, clean_title, clean_updated, recur_step_error,
 };
-use super::{ToolResult, children, clean_agent, db_err, log_event, renew_leases, require, touch};
+use super::{
+    ToolResult, ancestors, children, clean_agent, db_err, log_event, refuse_stage, renew_leases,
+    require, touch,
+};
 use crate::db::now;
-use crate::model::{Kind, Stage, Status, WorkType};
+use crate::model::{Kind, Refinement, Status, WorkType};
 use crate::tools::args::UpdateArgs;
 
 pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
@@ -19,6 +22,23 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
         return Err(
             "pass notes (replace the body) or notes_append (add to it), not both.".to_string(),
         );
+    }
+
+    refuse_stage(args.stage.as_ref())?;
+    if args.children.is_some() {
+        return Err(format!(
+            "update does not take children, so nothing was changed. To add them under {id}, call add with parent: \"{id}\" and children (leave title out); they go in one call, in order."
+        ));
+    }
+    if args.source.is_some() {
+        return Err(
+            "source can't be replaced or cleared: it is the user's original words. Use source_append to add a later message."
+                .to_string(),
+        );
+    }
+    let source_append = clean_source(args.source_append.as_deref())?;
+    if args.source_append.is_some() && source_append.is_none() {
+        return Err("source_append is empty. Pass the user's words to add.".to_string());
     }
 
     // Column assignments, validated before anything is written.
@@ -84,16 +104,19 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
         ));
         changed.push(if t.is_some() { "type" } else { "type cleared" });
     }
-    if let Some(s) = clean_updated(args.stage.as_deref(), Stage::parse_loose)? {
+    if let Some(s) = clean_updated(args.refinement.as_deref(), Refinement::parse_loose)? {
         sets.push((
-            "stage",
+            "refinement",
             s.map_or(Value::Null, |s| Value::Text(s.as_str().to_string())),
         ));
         changed.push(if s.is_some() {
-            "stage"
+            "refinement"
         } else {
-            "stage cleared"
+            "refinement cleared"
         });
+    }
+    if let Some(t) = args.tracked {
+        changed.push(if t { "tracked" } else { "untracked" });
     }
     let replace_notes = args
         .notes
@@ -104,9 +127,14 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
     if args.notes_append.is_some() && append.is_none() {
         return Err("notes_append is empty. Pass the text to add.".to_string());
     }
-    if sets.is_empty() && replace_notes.is_none() && append.is_none() {
+    if sets.is_empty()
+        && args.tracked.is_none()
+        && replace_notes.is_none()
+        && append.is_none()
+        && source_append.is_none()
+    {
         return Err(
-            "nothing to update. Pass at least one field (title, kind, type, stage, ordered, priority, due, defer_until, aliases, recur, notes, notes_append). To change status use set_status; to reparent use move."
+            "nothing to update. Pass at least one field (title, kind, type, refinement, tracked, ordered, priority, due, defer_until, aliases, recur, notes, notes_append, source_append). To change status use set_status; to reparent use move."
                 .to_string(),
         );
     }
@@ -119,6 +147,16 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
         check_kind_change(&tx, &node, kind)?;
     }
     check_recur(&tx, &node, args.kind, args.ordered, recur.as_ref())?;
+    if let Some(t) = &args.title
+        && !node.status.is_closed()
+        && let Some(parent_id) = node.parent_id
+    {
+        let title = clean_title(t)?;
+        if let Some(existing) = super::dupes::sibling_clash(&tx, parent_id, &title, Some(id))? {
+            let parent = require(&tx, parent_id)?;
+            return Err(super::dupes::refusal(&existing, &parent, &title));
+        }
+    }
 
     let now = now();
     if !sets.is_empty() {
@@ -140,6 +178,20 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
         )
         .map_err(db_err)?;
     }
+
+    match args.tracked {
+        // Tracking twice keeps the first time.
+        Some(true) => tx.execute(
+            "UPDATE nodes SET tracked_at = ?1 WHERE id = ?2 AND tracked_at IS NULL",
+            params![now, id.0],
+        ),
+        Some(false) => tx.execute(
+            "UPDATE nodes SET tracked_at = NULL WHERE id = ?1",
+            params![id.0],
+        ),
+        None => Ok(0),
+    }
+    .map_err(db_err)?;
 
     match (replace_notes, append) {
         (Some(None), _) => {
@@ -184,6 +236,30 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
         }
         (None, None) => {}
     }
+    if let Some(text) = source_append {
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT source FROM nodes WHERE id = ?1",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        let body = match old {
+            Some(old) => format!("{old}\n\n{text}"),
+            None => text,
+        };
+        if body.len() > MAX_NOTES {
+            return Err(format!(
+                "source would grow past {MAX_NOTES} bytes. It can't be shortened; add the rest to notes."
+            ));
+        }
+        tx.execute(
+            "UPDATE nodes SET source = ?1 WHERE id = ?2",
+            params![body, id.0],
+        )
+        .map_err(db_err)?;
+        changed.push("source appended");
+    }
     tx.execute(
         "UPDATE nodes SET updated_at = ?1 WHERE id = ?2",
         params![now, id.0],
@@ -194,9 +270,29 @@ pub fn update(conn: &mut Connection, args: UpdateArgs) -> ToolResult {
     log_event(&tx, id, &now, agent.as_deref(), "updated", &detail).map_err(db_err)?;
     touch(&tx, id, &now).map_err(db_err)?;
     renew_leases(&tx, id, agent.as_deref(), &now).map_err(db_err)?;
-    let title = require(&tx, id)?.title;
+    let after = require(&tx, id)?;
+    let mut reply = format!("Updated {id}  {}  ({detail})", after.title);
+    if args.notes_append.is_some() {
+        let held_above = agent.as_deref().is_some_and(|a| {
+            ancestors(&tx, id).is_ok_and(|up| {
+                up.iter().any(|n| {
+                    n.status == Status::InProgress
+                        && n.claimed_by.as_deref() == Some(a)
+                        && n.claim_expires.as_deref() > Some(now.as_str())
+                })
+            })
+        });
+        let action = crate::hints::Action::NotesAppended {
+            node: &after,
+            held_above,
+        };
+        if let Some(line) = crate::hints::hint(&action) {
+            reply.push('\n');
+            reply.push_str(&line);
+        }
+    }
     tx.commit().map_err(db_err)?;
-    Ok(format!("Updated {id}  {title}  ({detail})"))
+    Ok(reply)
 }
 
 /// Only tasks repeat, and never as a step of an ordered parent (see `recur_step_error`).
@@ -411,34 +507,39 @@ mod tests {
     }
 
     #[test]
-    fn sets_changes_and_clears_type_and_stage() {
+    fn sets_changes_and_clears_type_and_refinement() {
         let (mut conn, dir) = temp_db("up-type");
         add(&mut conn, args(None, "Task", Kind::Task)).unwrap(); // 2
         let ts = |conn: &Connection| -> (Option<String>, Option<String>) {
-            conn.query_row("SELECT work_type, stage FROM nodes WHERE id = 2", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            conn.query_row(
+                "SELECT work_type, refinement FROM nodes WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap()
         };
         let out = up(
             &mut conn,
-            json!({"id": 2, "type": "Bug", "stage": "In review"}),
+            json!({"id": 2, "type": "Bug", "refinement": "Planned"}),
         )
         .unwrap();
-        assert_eq!(out, "Updated SPOKE-2  Task  (type, stage)");
-        assert_eq!(ts(&conn), (Some("bug".into()), Some("in_review".into())));
+        assert_eq!(out, "Updated SPOKE-2  Task  (type, refinement)");
+        assert_eq!(ts(&conn), (Some("bug".into()), Some("planned".into())));
         up(
             &mut conn,
-            json!({"id": 2, "type": "chore", "stage": "done"}),
+            json!({"id": 2, "type": "chore", "refinement": "ready"}),
         )
         .unwrap();
-        assert_eq!(ts(&conn), (Some("chore".into()), Some("done".into())));
+        assert_eq!(ts(&conn), (Some("chore".into()), Some("ready".into())));
         let status: String = conn
             .query_row("SELECT status FROM nodes WHERE id = 2", [], |r| r.get(0))
             .unwrap();
         assert_ne!(status, "done");
-        let out = up(&mut conn, json!({"id": 2, "type": " ", "stage": ""})).unwrap();
-        assert_eq!(out, "Updated SPOKE-2  Task  (type cleared, stage cleared)");
+        let out = up(&mut conn, json!({"id": 2, "type": " ", "refinement": ""})).unwrap();
+        assert_eq!(
+            out,
+            "Updated SPOKE-2  Task  (type cleared, refinement cleared)"
+        );
         assert_eq!(ts(&conn), (None, None));
         let detail: String = conn
             .query_row(
@@ -447,18 +548,65 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(detail, "type cleared, stage cleared");
+        assert_eq!(detail, "type cleared, refinement cleared");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn rejects_bad_type_and_stage() {
+    fn tracks_and_untracks_keeping_the_first_time() {
+        let (mut conn, dir) = temp_db("up-tracked");
+        add(&mut conn, args(None, "Task", Kind::Task)).unwrap(); // 2
+        let tracked = |conn: &Connection| -> Option<String> {
+            conn.query_row("SELECT tracked_at FROM nodes WHERE id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(tracked(&conn), None);
+        let out = up(&mut conn, json!({"id": 2, "tracked": true})).unwrap();
+        assert_eq!(out, "Updated SPOKE-2  Task  (tracked)");
+        let first = tracked(&conn).unwrap();
+        conn.execute(
+            "UPDATE nodes SET tracked_at = '2020-01-01T00:00:00Z' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        up(&mut conn, json!({"id": 2, "tracked": true})).unwrap();
+        assert_eq!(tracked(&conn).as_deref(), Some("2020-01-01T00:00:00Z"));
+        assert!(first.as_str() > "2020");
+        let out = up(&mut conn, json!({"id": 2, "tracked": false})).unwrap();
+        assert_eq!(out, "Updated SPOKE-2  Task  (untracked)");
+        assert_eq!(tracked(&conn), None);
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM events WHERE node_id = 2 AND type = 'updated' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail, "untracked");
+        // Nothing else changed.
+        let (status, priority): (String, Option<i64>) = conn
+            .query_row("SELECT status, priority FROM nodes WHERE id = 2", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), priority), ("open", None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_bad_type_and_refinement() {
         let (mut conn, dir) = temp_db("up-type-bad");
         add(&mut conn, args(None, "Task", Kind::Task)).unwrap(); // 2
         let e = up(&mut conn, json!({"id": 2, "type": "bugg"})).unwrap_err();
         assert!(e.contains("bug, feature"), "{e}");
-        let e = up(&mut conn, json!({"id": 2, "title": "X", "stage": "soon"})).unwrap_err();
-        assert!(e.contains("in_review"), "{e}");
+        let e = up(
+            &mut conn,
+            json!({"id": 2, "title": "X", "refinement": "soon"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("planned"), "{e}");
         assert_eq!(row(&conn, 2).0, "Task");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -471,7 +619,10 @@ mod tests {
 
         // Append with no existing notes.
         let out = up(&mut conn, json!({"id": 2, "notes_append": "  first  "})).unwrap();
-        assert_eq!(out, "Updated SPOKE-2  Task  (notes appended)");
+        assert_eq!(
+            out,
+            "Updated SPOKE-2  Task  (notes appended)\nNext: Recording progress? Claim it so other agents skip it."
+        );
         assert_eq!(notes_row(&conn, 2).as_deref(), Some("first"));
 
         // Append onto existing notes.

@@ -1,8 +1,14 @@
 //! The read-only JSON API under `/api`, for the web view (`spokes-view`), which calls it
 //! server to server:
 //!
-//! - `GET /api/tree?root=&depth=&include_closed=`: a slice of the tree for lazy loading.
+//! - `GET /api/tree?root=&depth=&include_closed=&include_dropped=`: a slice of the tree for lazy loading.
 //! - `GET /api/nodes/{id}`: one node with its notes, breadcrumb and last events.
+//! - `GET /api/history?root=`: a subtree's nodes (closed ones too) and all their events,
+//!   oldest first, for replaying its history.
+//! - `GET /api/search?q=&limit=&include_closed=&include_dropped=&scope=`: the `search` tool's ranked
+//!   matches as data, each with its breadcrumb ids, for finding a node in the view.
+//! - `GET /api/tracked`: the nodes the user tracks (set through MCP), newest first, each with
+//!   its breadcrumb and progress over its descendant tasks, for the view's Tracked list.
 //!
 //! It reads through its own read-only SQLite connection (WAL lets it read while MCP
 //! writes), so it can neither write nor hold the MCP connection's lock. Responses carry
@@ -30,8 +36,10 @@ use tower_http::compression::CompressionLayer;
 use crate::config::Config;
 use crate::format::today_in;
 use crate::model::NodeId;
+use crate::store::load;
+use crate::store::search as find;
 use crate::store::view::{
-    self, DEFAULT_DEPTH, Detail, MAX_DEPTH, NODE_LIMIT, Slice, SliceQuery, ViewError,
+    self, DEFAULT_DEPTH, Detail, History, MAX_DEPTH, NODE_LIMIT, Slice, SliceQuery, ViewError,
 };
 
 #[derive(Clone)]
@@ -65,10 +73,13 @@ pub fn router(config: &Config) -> anyhow::Result<Router> {
     Ok(Router::new()
         .route("/tree", get(tree))
         .route("/nodes/{id}", get(node))
+        .route("/history", get(history))
+        .route("/search", get(search))
+        .route("/tracked", get(tracked))
         .fallback(|| async {
             error(
                 StatusCode::NOT_FOUND,
-                "no such endpoint; use /api/tree or /api/nodes/{id}",
+                "no such endpoint; use /api/tree, /api/nodes/{id}, /api/history, /api/search or /api/tracked",
             )
         })
         .method_not_allowed_fallback(|| async {
@@ -245,6 +256,17 @@ fn parse_id(value: &str, name: &str) -> Result<NodeId, ApiError> {
     })
 }
 
+/// `include_closed` (done nodes, and dropped ones too when `include_dropped` is absent)
+/// and `include_dropped`.
+fn visibility(p: &std::collections::HashMap<String, String>) -> Result<(bool, bool), ApiError> {
+    let include_closed = parse_bool(p.get("include_closed"), "include_closed")?;
+    let include_dropped = match p.get("include_dropped") {
+        None => include_closed,
+        v => parse_bool(v, "include_dropped")?,
+    };
+    Ok((include_closed, include_dropped))
+}
+
 fn parse_bool(value: Option<&String>, name: &str) -> Result<bool, ApiError> {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         None => Ok(false),
@@ -270,6 +292,7 @@ struct TreeBody {
     root: i64,
     depth: i64,
     include_closed: bool,
+    include_dropped: bool,
     node_limit: usize,
     #[serde(flatten)]
     slice: Slice,
@@ -283,12 +306,24 @@ struct NodeBody {
     detail: Detail,
 }
 
+#[derive(Serialize)]
+struct HistoryBody {
+    #[serde(flatten)]
+    meta: Meta,
+    root: i64,
+    #[serde(flatten)]
+    history: History,
+}
+
 async fn tree(
     State(api): State<Api>,
     headers: HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let p = params(query, &["root", "depth", "include_closed"])?;
+    let p = params(
+        query,
+        &["root", "depth", "include_closed", "include_dropped"],
+    )?;
     let root = match p.get("root") {
         None => crate::model::ROOT_ID,
         Some(v) => parse_id(v, "root")?,
@@ -306,13 +341,19 @@ async fn tree(
                 ))
             })?,
     };
-    let include_closed = parse_bool(p.get("include_closed"), "include_closed")?;
+    let (include_closed, include_dropped) = visibility(&p)?;
     let q = SliceQuery {
         root,
         depth,
         include_closed,
+        include_dropped,
     };
-    let tag = format!("t.{}.{depth}.{}", root.0, u8::from(include_closed));
+    let tag = format!(
+        "t.{}.{depth}.{}{}",
+        root.0,
+        u8::from(include_closed),
+        u8::from(include_dropped)
+    );
     Ok(respond(api, headers, tag, move |conn, meta, today, now| {
         let slice = view::slice(conn, q, today, now)?;
         Ok(TreeBody {
@@ -320,6 +361,7 @@ async fn tree(
             root: root.0,
             depth,
             include_closed,
+            include_dropped,
             node_limit: NODE_LIMIT,
             slice,
         })
@@ -333,13 +375,186 @@ async fn node(
     UrlPath(id): UrlPath<String>,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let p = params(query, &["include_closed"])?;
+    let p = params(query, &["include_closed", "include_dropped"])?;
     let id = parse_id(&id, "id")?;
-    let include_closed = parse_bool(p.get("include_closed"), "include_closed")?;
-    let tag = format!("n.{}.{}", id.0, u8::from(include_closed));
+    let (include_closed, include_dropped) = visibility(&p)?;
+    let tag = format!(
+        "n.{}.{}{}",
+        id.0,
+        u8::from(include_closed),
+        u8::from(include_dropped)
+    );
     Ok(respond(api, headers, tag, move |conn, meta, today, now| {
-        let detail = view::detail(conn, id, include_closed, today, now)?;
+        let detail = view::detail(conn, id, include_closed, include_dropped, today, now)?;
         Ok(NodeBody { meta, detail })
+    })
+    .await)
+}
+
+async fn history(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let p = params(query, &["root"])?;
+    let root = match p.get("root") {
+        None => crate::model::ROOT_ID,
+        Some(v) => parse_id(v, "root")?,
+    };
+    let tag = format!("h.{}", root.0);
+    Ok(respond(api, headers, tag, move |conn, meta, today, now| {
+        let history = view::history(conn, root, today, now)?;
+        Ok(HistoryBody {
+            meta,
+            root: root.0,
+            history,
+        })
+    })
+    .await)
+}
+
+#[derive(Serialize)]
+struct TrackedBody {
+    #[serde(flatten)]
+    meta: Meta,
+    nodes: Vec<view::TrackedNode>,
+}
+
+async fn tracked(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    params(query, &[])?;
+    Ok(respond(
+        api,
+        headers,
+        "k".to_string(),
+        move |conn, meta, today, now| {
+            let nodes = view::tracked(conn, today, now)?;
+            Ok(TrackedBody { meta, nodes })
+        },
+    )
+    .await)
+}
+
+/// Longest `q` accepted, in characters.
+const MAX_QUERY_CHARS: usize = 200;
+
+#[derive(Serialize)]
+struct SearchBody {
+    #[serde(flatten)]
+    meta: Meta,
+    query: String,
+    scope: i64,
+    include_closed: bool,
+    include_dropped: bool,
+    #[serde(flatten)]
+    found: find::ApiSearch,
+}
+
+async fn search(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let p = params(
+        query,
+        &[
+            "q",
+            "limit",
+            "offset",
+            "include_closed",
+            "include_dropped",
+            "scope",
+            "match",
+        ],
+    )?;
+    let q = p.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
+    if q.chars().count() > MAX_QUERY_CHARS {
+        return Err(bad(format!(
+            "q is longer than {MAX_QUERY_CHARS} characters"
+        )));
+    }
+    let kws = find::query_keywords(&q);
+    if kws.is_empty() {
+        return Err(bad(
+            "q needs at least one word, e.g. q=server homelab (words are alternatives)",
+        ));
+    }
+    let limit = match p.get("limit") {
+        None => find::API_DEFAULT_LIMIT,
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|l| (1..=find::API_MAX_LIMIT).contains(l))
+            .ok_or_else(|| {
+                bad(format!(
+                    "limit must be a whole number from 1 to {}",
+                    find::API_MAX_LIMIT
+                ))
+            })?,
+    };
+    let offset = match p.get("offset") {
+        None => 0,
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|o| *o <= find::MAX_OFFSET)
+            .ok_or_else(|| {
+                bad(format!(
+                    "offset must be a whole number from 0 to {}",
+                    find::MAX_OFFSET
+                ))
+            })?,
+    };
+    let (include_closed, include_dropped) = visibility(&p)?;
+    let scope = match p.get("scope") {
+        None => crate::model::ROOT_ID,
+        Some(v) => parse_id(v, "scope")?,
+    };
+    let mode = match p.get("match").map(|v| v.trim()) {
+        None => find::MatchMode::Best,
+        Some("") => return Err(bad("match must be best, any or all")),
+        Some(v) => find::MatchMode::parse(v).map_err(|_| bad("match must be best, any or all"))?,
+    };
+    // The query text goes into the ETag as a hash: it is free text, a header is not.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&q, &mut hasher);
+    let tag = format!(
+        "s.{:x}.{limit}.{offset}.{}{}.{}.{}",
+        std::hash::Hasher::finish(&hasher),
+        u8::from(include_closed),
+        u8::from(include_dropped),
+        scope.0,
+        mode.as_str()
+    );
+    Ok(respond(api, headers, tag, move |conn, meta, _today, _now| {
+        if load(conn, scope)?.is_none() {
+            return Err(ViewError::NotFound(format!("{scope} does not exist")));
+        }
+        let found = find::api_search(
+            conn,
+            &q,
+            kws,
+            mode,
+            scope,
+            find::Show {
+                done: include_closed,
+                dropped: include_dropped,
+            },
+            find::Page { offset, limit },
+        )?;
+        Ok(SearchBody {
+            meta,
+            query: q,
+            scope: scope.0,
+            include_closed,
+            include_dropped,
+            found,
+        })
     })
     .await)
 }

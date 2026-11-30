@@ -14,7 +14,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::add::MAX_NOTES;
 use super::{
-    DEFAULT_LEASE_MINUTES, ToolResult, ancestors, db_err, lease_end, log_event, require, touch,
+    DEFAULT_LEASE_MINUTES, ToolResult, ancestors, children, db_err, lease_end, log_event, require,
+    touch,
 };
 use crate::db::now;
 use crate::format::{clock, today_in};
@@ -24,11 +25,11 @@ use crate::tools::args::{AnswerArgs, AskArgs, ClaimArgs, ReleaseArgs};
 const MAX_LEASE_MINUTES: i64 = 24 * 60;
 const MAX_QUESTION: usize = 1000;
 
-/// The atomic claim. Wins only if the node is a claimable task (open, or already ours,
-/// or a claim whose lease has run out) and no other agent holds a live claim on a
-/// descendant. A claim inside another agent's claimed project is allowed: that is the
-/// orchestrator pattern (the orchestrator claims the project, each worker claims its
-/// own step). ?1 id, ?2 agent, ?3 now, ?4 new lease end.
+/// The atomic claim. Wins only if the node is a claimable task: open, or already ours,
+/// or a claim whose lease has run out. Only the node itself counts. Claims above or
+/// beneath it, whoever holds them, do not block it, so the orchestrator pattern (one
+/// agent on the project, each worker on its own step) works in either order
+/// (SPOKE-551). ?1 id, ?2 agent, ?3 now, ?4 new lease end.
 const CLAIM_SQL: &str = "
 UPDATE nodes
    SET status = 'in_progress', claimed_by = ?2, claim_expires = ?4,
@@ -36,14 +37,7 @@ UPDATE nodes
  WHERE id = ?1 AND kind = 'task' AND parent_id IS NOT NULL
    AND (status = 'open'
         OR (status = 'in_progress'
-            AND (claimed_by = ?2 OR claim_expires IS NULL OR claim_expires <= ?3)))
-   AND NOT EXISTS (
-       WITH RECURSIVE down(id) AS (
-         SELECT id FROM nodes WHERE parent_id = ?1
-         UNION ALL
-         SELECT c.id FROM nodes c JOIN down ON c.parent_id = down.id)
-       SELECT 1 FROM nodes d JOIN down ON d.id = down.id
-        WHERE d.status = 'in_progress' AND d.claimed_by != ?2 AND d.claim_expires > ?3)";
+            AND (claimed_by = ?2 OR claim_expires IS NULL OR claim_expires <= ?3)))";
 
 pub fn claim(conn: &mut Connection, args: ClaimArgs, tz: Tz) -> ToolResult {
     let id = args.id.parse()?;
@@ -121,15 +115,129 @@ pub fn claim(conn: &mut Connection, args: ClaimArgs, tz: Tz) -> ToolResult {
             a.claimed_by.as_deref().unwrap_or("another agent")
         ));
     }
+    if let Some(line) = held_beneath(&tx, id, &agent, &now, tz)? {
+        reply.push_str(&line);
+    }
     if before.answered_at.is_some() {
         reply.push_str(" The user answered a question on it: read the notes (get notes: true).");
     } else if before.has_notes && before.status != Status::InProgress {
         reply.push_str(" It has notes: read them with get notes: true.");
     }
+    let renewed =
+        before.status == Status::InProgress && before.claimed_by.as_deref() == Some(&agent);
+    if !renewed
+        && before.child_total > before.child_done
+        && let Some(line) = parent_hint(&tx, &before, &agent, &now)?
+    {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    if !renewed
+        && let Some(line) = crate::hints::hint(&crate::hints::Action::Claimed { node: &before })
+    {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
     log_event(&tx, id, &now, Some(&agent), "claimed", &detail).map_err(db_err)?;
     touch(&tx, id, &now).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
     Ok(reply)
+}
+
+/// The claim-on-parent hint (SPOKE-692): name the open subtasks so a worker claims the one
+/// it is working on.
+fn parent_hint(
+    conn: &Connection,
+    parent: &Node,
+    agent: &str,
+    now: &str,
+) -> Result<Option<String>, String> {
+    let kids = children(conn, parent.id)?;
+    let open: Vec<Node> = if parent.ordered {
+        match kids.iter().position(|c| !c.status.is_closed()) {
+            Some(i) if kids[i].status == Status::Open => kids[i..]
+                .iter()
+                .filter(|c| c.status == Status::Open)
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        kids.into_iter()
+            .filter(|c| c.status == Status::Open)
+            .collect()
+    };
+    let held_below: bool = conn
+        .query_row(
+            "WITH RECURSIVE down(id) AS (
+               SELECT id FROM nodes WHERE parent_id = ?1
+               UNION ALL
+               SELECT c.id FROM nodes c JOIN down ON c.parent_id = down.id)
+             SELECT EXISTS (SELECT 1 FROM nodes d JOIN down ON d.id = down.id
+              WHERE d.status = 'in_progress' AND d.claimed_by = ?2 AND d.claim_expires > ?3)",
+            params![parent.id.0, agent, now],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    let action = crate::hints::Action::ParentClaimed {
+        parent,
+        open: &open,
+        held_below,
+    };
+    Ok(crate::hints::hint(&action))
+}
+
+/// How many held tasks a claim reply names before "+N more".
+const LISTED_HELD: usize = 3;
+
+/// The tasks beneath `id`, at any depth, that other agents hold with a live claim: the
+/// claimer gets the project, not those (SPOKE-551). State, not a hint, so
+/// `SPOKES_HINTS=0` keeps it.
+fn held_beneath(
+    conn: &Connection,
+    id: NodeId,
+    agent: &str,
+    now: &str,
+    tz: Tz,
+) -> Result<Option<String>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "WITH RECURSIVE down(id) AS (
+               SELECT id FROM nodes WHERE parent_id = ?1
+               UNION ALL
+               SELECT c.id FROM nodes c JOIN down ON c.parent_id = down.id)
+             SELECT d.id, d.title, d.claimed_by, d.claim_expires FROM nodes d JOIN down ON d.id = down.id
+              WHERE d.status = 'in_progress' AND d.claimed_by != ?2 AND d.claim_expires > ?3
+              ORDER BY d.id",
+        )
+        .map_err(db_err)?;
+    let held: Vec<(i64, String, String, String)> = stmt
+        .query_map(params![id.0, agent, now], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .and_then(|rows| rows.collect())
+        .map_err(db_err)?;
+    if held.is_empty() {
+        return Ok(None);
+    }
+    let mut named: Vec<String> = held
+        .iter()
+        .take(LISTED_HELD)
+        .map(|(did, title, who, until)| {
+            format!(
+                "{} {title} ({who}, until {})",
+                NodeId(*did),
+                clock(until, tz)
+            )
+        })
+        .collect();
+    if held.len() > LISTED_HELD {
+        named.push(format!("+{} more", held.len() - LISTED_HELD));
+    }
+    Ok(Some(format!(
+        " Other agents hold work under it, which stays theirs: {}.",
+        named.join(", ")
+    )))
 }
 
 /// Why a claim lost, and what to do instead.
@@ -167,32 +275,39 @@ fn refusal(
         ));
     }
     if let Some(line) = held_by_other(node, agent, now, tz) {
-        return Ok(line);
-    }
-    let below: Option<(i64, String, String, String)> = conn
-        .query_row(
-            "WITH RECURSIVE down(id) AS (
-               SELECT id FROM nodes WHERE parent_id = ?1
-               UNION ALL
-               SELECT c.id FROM nodes c JOIN down ON c.parent_id = down.id)
-             SELECT d.id, d.title, d.claimed_by, d.claim_expires FROM nodes d JOIN down ON d.id = down.id
-              WHERE d.status = 'in_progress' AND d.claimed_by != ?2 AND d.claim_expires > ?3
-              LIMIT 1",
-            params![id.0, agent, now],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(db_err)?;
-    if let Some((did, title, who, until)) = below {
-        return Ok(format!(
-            "{} {title} under {id} is claimed by {who} until {}. Claim a different step, or ask the user.",
-            NodeId(did),
-            clock(&until, tz)
-        ));
+        return with_other_work(conn, node, line, tz);
     }
     Ok(format!(
         "{id} could not be claimed just now. Run next and pick again."
     ))
+}
+
+/// A refusal over someone else's claim, ending with where to find other work (SPOKE-1079).
+/// The parent is named only when it has another open task that `next` could offer; the
+/// steps of an ordered parent wait for the held one, and a deferred task is hidden, so
+/// neither counts.
+fn with_other_work(conn: &Connection, node: &Node, line: String, tz: Tz) -> Result<String, String> {
+    let today = today_in(tz).to_string();
+    let scope = match node.parent_id {
+        Some(pid) => {
+            let parent = require(conn, pid)?;
+            let other = children(conn, pid)?.iter().any(|c| {
+                c.id != node.id
+                    && c.kind == Kind::Task
+                    && c.status == Status::Open
+                    && c.defer_until.as_deref().is_none_or(|d| d <= today.as_str())
+            });
+            (parent.parent_id.is_some() && !parent.ordered && other).then_some(parent)
+        }
+        None => None,
+    };
+    let action = crate::hints::Action::ClaimRefused {
+        scope: scope.as_ref(),
+    };
+    Ok(match crate::hints::hint(&action) {
+        Some(hint) => format!("{line}\n{hint}"),
+        None => line,
+    })
 }
 
 fn live_other(n: &Node, agent: &str, now: &str) -> bool {
@@ -262,6 +377,7 @@ pub fn release(conn: &mut Connection, args: ReleaseArgs, tz: Tz) -> ToolResult {
             &format!("Released by {agent} ({}): {note}", today_in(tz)),
         )?;
     }
+    let handoff = note.is_some() || noted_since_claim(&tx, id)?;
     log_event(&tx, id, &now, Some(&agent), "released", note.unwrap_or("")).map_err(db_err)?;
     touch(&tx, id, &now).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
@@ -272,7 +388,30 @@ pub fn release(conn: &mut Connection, args: ReleaseArgs, tz: Tz) -> ToolResult {
     if note.is_some() {
         reply.push_str(" Your note was added to its notes.");
     }
+    let action = crate::hints::Action::Released {
+        node: &node,
+        handoff,
+    };
+    if let Some(line) = crate::hints::hint(&action) {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
     Ok(reply)
+}
+
+/// Whether notes were appended or replaced on the node since it was last claimed (a
+/// renewal does not count as a new claim).
+fn noted_since_claim(conn: &Connection, id: NodeId) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events
+          WHERE node_id = ?1 AND type = 'updated'
+            AND (detail LIKE '%notes appended%' OR detail LIKE '%notes replaced%')
+            AND id > COALESCE((SELECT MAX(id) FROM events
+                  WHERE node_id = ?1 AND type = 'claimed' AND detail NOT LIKE 'renewed%'), 0))",
+        params![id.0],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
 }
 
 pub fn ask(conn: &mut Connection, args: AskArgs, tz: Tz) -> ToolResult {
@@ -330,10 +469,15 @@ pub fn ask(conn: &mut Connection, args: AskArgs, tz: Tz) -> ToolResult {
     log_event(&tx, id, &now, Some(&agent), "asked", &question).map_err(db_err)?;
     touch(&tx, id, &now).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
-    Ok(format!(
+    let mut reply = format!(
         "{id} {} is waiting on the user: \"{question}\". It is at the top of next under NEEDS YOU. Stop work on it until it is answered.",
         node.title
-    ))
+    );
+    if let Some(line) = crate::hints::hint(&crate::hints::Action::Asked { node: &node }) {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    Ok(reply)
 }
 
 pub fn answer(conn: &mut Connection, args: AnswerArgs, tz: Tz) -> ToolResult {
@@ -375,10 +519,15 @@ pub fn answer(conn: &mut Connection, args: AnswerArgs, tz: Tz) -> ToolResult {
     log_event(&tx, id, &now, None, "answered", text).map_err(db_err)?;
     touch(&tx, id, &now).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
-    Ok(format!(
+    let mut reply = format!(
         "Answered {id} {}; it is open again, with the question and answer in its notes. next lists it under NEEDS YOU as answered until an agent claims it.",
         node.title
-    ))
+    );
+    if let Some(line) = crate::hints::hint(&crate::hints::Action::Answered { node: &node }) {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    Ok(reply)
 }
 
 /// Adds a paragraph to the notes body and keeps the search index in step.

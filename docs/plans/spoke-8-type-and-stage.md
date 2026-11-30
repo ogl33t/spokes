@@ -1,12 +1,14 @@
 ---
-status: Done
+status: In progress
 spoke: SPOKE-8
 started: 2026-11-23
-finished: 2026-11-23
+finished:
 summary: Add an optional type (bug/feature/chore/idea/epic) and stage field to Spokes nodes, settable via add/update, shown on lines, filterable in search and next, exposed in /api.
 ---
 
 # SPOKE-8: type and stage fields on nodes
+
+> **Update (2026-11-25):** `stage` was renamed **`refinement`** (idea, brainstormed, understood, planned, ready) and `in_progress`, `in_review` and `done` were removed from it, because they duplicated status and could disagree with it (folded into migration 5, which only adds columns; the old argument name `stage` is refused). `spike` was added to the types, and a `guide` tool was added. Steps 1 to 7 below are the original plan and still say `stage`; read them as history. What remains to add is under **Follow-ups**.
 
 ## Context
 
@@ -224,26 +226,28 @@ Not authorized (stop and ask): editing `ogl33t/stacks`, redeploying in Arcane, t
 - **Stale tool schemas:** this session's MCP tool schemas won't show the new args until Claude Code reconnects. The production check uses curl.
 - **spokes-view:** reads `/api` with fields added. It is additive, but if it decodes strictly it could break. A check in the production step: load spokes-view after the redeploy.
 
-## What shipped
+## Follow-ups (still to add to this feature)
 
-All seven steps landed in PR #1 (merged fast-forward as 9ce051e, version 0.4.0), deployed to kdev3 as `ghcr.io/ogl33t/spokes:sha-9ce051e`.
+Written 2026-11-25 after the refinement rename. Ordered by value; each is its own change.
 
-**Tested how**
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (71 unit + 10 API + 18 MCP + 1 backup tests) locally and in CI.
-- Release build on a fresh DB, over curl JSON-RPC to `/mcp`: add with `type: "Bug", stage: "In review"`, a bad type error, filter-only and keyword+filter search, `next type: bug`, get flags, update clearing type with stage `done` (status stayed open), `GET /api/nodes/{id}`.
-- Migration 4 on a copy of the 2026-11-22 live backup: 178 nodes load with null type/stage, `/api/tree` 200.
-- Production (container on kdev3, reached from the host since the public URL is behind Cloudflare Access): migration 4 applied on start; SPOKE-8 set to bug/in_review; `search query: "" stage: in_review` listed it; `/api/nodes/8` returned both fields with version 0.4.0; then set to feature/done.
+### 1. Keep non-actionable work out of `next` (do first)
+**Problem.** Open tasks that are not meant to be done soon (for example hobby ideas) count toward "+N more open" and compete in `next`. Today nothing hides them except `defer_until`, which needs a date. `type` and `refinement` only filter when the caller passes them, and `next {}` ignores both.
+**Add.**
+- A **`someday` status**, set with `set_status`. Someday nodes are left out of `next` and its open count, and still shown by `get` and `search`. It is the "no date" version of a deferral, and it belongs in status because it answers "should anyone act on this soon?".
+- A **`reference` kind** (alongside `area` and `task`) for things that are kept, not done, such as a bookmarked link. It has no done state, like an area; `set_status done` is refused; `next` and the open counts skip it; it can hold notes and links and sit under a task or area.
+- A periodic nudge in `next` so someday does not become a graveyard: one line such as "N someday items, oldest 90 days".
+**Done when:** with someday and reference nodes in the tree, `next` and "+N more open" count none of them, `get` and `search` still find them, and the `guide` explains both.
+**Interaction.** Drop `type: idea` when this lands (it overlaps `refinement: idea` and someday); keep `refinement: idea` for early work that is still active.
 
-**Untested**
-- `next type: bug` in production returned "Nothing under SPOKE-1 To do matches type bug." because SPOKE-8, the only bug-typed node, was claimed by the build and claimed work is hidden from next. The filter itself is covered by unit tests and the local run.
-- spokes-view: the page returns 200 after the redeploy, but its data view was not loaded in a browser (Cloudflare Access).
+### 2. Viewer: someday and reference
+spokes-view already shows `refinement` and the `spike` type. When item 1 lands, add the someday status and reference kind to the legend.
 
-**Deviations**
-- The plan had not been copied into the repo after approval; it was committed to main first (787b7a3).
-- Version bumped to 0.4.0 by hand. The `.githooks` version scripts were not used (they are not set up locally and use GNU-only sed).
-- The fork had the `ci` and `codeql` workflows disabled and lacked the dependency graph that dependency review needs; both were enabled (with Brandon's OK) and CI went green.
-- Delivery step 6: instead of an Arcane redeploy of `:latest`, `ogl33t/stacks` `kdev3/spokes/compose.yaml` was pinned to `sha-9ce051e` (cd4730b, at Brandon's direction) and Arcane Git Sync redeployed it.
-- A pre-redeploy backup was taken: `/data/backups/pre-spoke8-20261123.db`.
-- Search with a filter only and no hits says "No matches for <filters>. Browse with get SPOKE-1." (no synonym hint).
+### 3. Next-action hints on write replies
+Live Spokes node SPOKE-738 (p1). A one-line "Next:" hint after writes, such as "add some aliases", "the last step is done, close the parent". The `guide` tool is the page those hints point at.
 
-**Follow-ups**: SPOKE-201 (bk-flow: use the stage field), SPOKE-202 (spokes: bump-stack job).
+### 4. Cross-project links and gate nodes
+Links are planned for v1.1 in `docs/spec.md` (a table `from_id, to_id, type`; "blocks" and "related to"; SPOKE-236). A feature that needs several parts from different projects gets a **gate node** under its own project, linked with `needs` to each part, closing only when all are done, shown as "2 of 3 done". This is the answer to epic-of-epics without giving a node two parents.
+
+### 5. Clean up the type list
+`epic` duplicates the tree: a node with children already is one. Decide whether to drop `epic` (and `idea`, see item 1) from the types once links exist.
+

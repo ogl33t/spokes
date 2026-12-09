@@ -13,3 +13,9 @@ CVE-2026-124851 exp:2026-12-26
 # image ships the fix (the weekly base-image-watch workflow turns red when that happens).
 CVE-2026-107494 exp:2026-12-26
 CVE-2026-124709 exp:2026-12-26
+# Accepted until 2026-12-26 (Brandon approved 2026-12-09): libc6 2.41-12+deb13u5 comes from the
+# distroless base image (gcr.io/distroless/cc-debian13:nonroot). The bug is an unsanitized
+# OUTPUT_CHARSET environment variable; only the deployer (the stack compose file) sets this
+# container's environment. Fixed in Debian as 2.41-12+deb13u6, not yet in distroless. Remove it as
+# soon as the base image ships the fix (the weekly base-image-watch workflow turns red when that happens).
+CVE-2026-136270 exp:2026-12-26

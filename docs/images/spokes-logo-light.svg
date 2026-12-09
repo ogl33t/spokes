@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 330 120" width="330" height="120" role="img" aria-labelledby="t">
+  <title id="t">Spokes</title>
+  <line x1="60.0" y1="40.0" x2="60.0" y2="16.0" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="75.8" y1="47.7" x2="91.5" y2="35.4" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="79.7" y1="63.5" x2="105.3" y2="68.0" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="69.4" y1="77.7" x2="77.8" y2="93.6" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="52.5" y1="78.5" x2="43.1" y2="101.7" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="41.0" y1="66.2" x2="22.0" y2="72.4" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="43.0" y1="49.4" x2="22.7" y2="36.7" stroke="#9aa1b9" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="60.0" cy="16.0" r="7" fill="#7aa2f7"/>
+  <circle cx="91.5" cy="35.4" r="6" fill="#bb9af7"/>
+  <circle cx="105.3" cy="68.0" r="7" fill="#9ece6a"/>
+  <circle cx="77.8" cy="93.6" r="6" fill="#e0af68"/>
+  <circle cx="43.1" cy="101.7" r="7" fill="#73daca"/>
+  <circle cx="22.0" cy="72.4" r="6" fill="#f7768e"/>
+  <circle cx="22.7" cy="36.7" r="6.5" fill="#7dcfff"/>
+  <circle cx="60" cy="60" r="14" fill="none" stroke="#dfe3ee" stroke-width="4"/>
+  <path d="M60 46 A14 14 0 1 1 47.3 66.0" fill="none" stroke="#9ece6a" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="60" cy="60" r="8" fill="#e0af68"/>
+  <text x="128" y="78" fill="#1a1d29" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="56" font-weight="700" letter-spacing="-1">Spokes</text>
+</svg>

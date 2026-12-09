@@ -5,3 +5,11 @@
 # Remove this entry as soon as the base image ships the fix (the weekly base-image-watch workflow
 # turns red when that happens). Do not add package-wide or severity-wide ignores here.
 CVE-2026-124851 exp:2026-12-26
+# Accepted until 2026-12-26 (Brandon approved 2026-12-04): libssl3t64 3.5.9-1~deb13u1 comes from the
+# distroless base image (gcr.io/distroless/cc-debian13:nonroot). Both are denial-of-service bugs in
+# OpenSSL's QUIC code. The binary never loads OpenSSL: readelf shows it links only libc, libm,
+# libgcc_s and ld-linux (TLS, where used, is rustls), and it has no QUIC.
+# Fixed in Debian as 3.5.10-1~deb13u1, not yet in distroless. Remove both lines as soon as the base
+# image ships the fix (the weekly base-image-watch workflow turns red when that happens).
+CVE-2026-107494 exp:2026-12-26
+CVE-2026-124709 exp:2026-12-26

@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "spokes"
-version = "0.35.0"
+version = "0.35.1"
 dependencies = [
  "anyhow",
  "axum",

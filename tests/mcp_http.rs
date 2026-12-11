@@ -156,12 +156,10 @@ async fn walking_skeleton_over_http() {
         .await;
     assert_eq!(init["result"]["serverInfo"]["name"], "spokes");
     assert!(init["result"]["capabilities"]["tools"].is_object());
-    assert!(
-        init["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("SPOKE-")
-    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("SPOKE-"));
+    assert!(instructions.contains("batch"), "{instructions}");
+    assert!(instructions.contains("$N"), "{instructions}");
     let (status, _) = mcp
         .post(
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -4301,4 +4299,28 @@ async fn duplicate_warning_survives_hints_off_over_http() {
     );
     assert!(!out.contains("Next: "), "{out}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fenced block of `lang` that follows `<!-- marker -->` in the agent manual.
+fn manual_block(marker: &str, lang: &str) -> &'static str {
+    let manual = include_str!("../docs/AGENTS.md");
+    let (_, after) = manual
+        .split_once(&format!("<!-- {marker} -->\n```{lang}\n"))
+        .unwrap_or_else(|| panic!("docs/AGENTS.md has no {lang} block marked {marker}"));
+    after.split_once("\n```").unwrap().0
+}
+
+/// The batch example in docs/AGENTS.md runs as written and answers as shown (SPOKE-861).
+#[tokio::test]
+async fn the_manuals_batch_example_runs_as_written() {
+    let dir = temp_dir("manual-batch");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let example: Value = serde_json::from_str(manual_block("batch-example", "json")).unwrap();
+    let reply = mcp.ok("batch", example).await;
+    assert_eq!(reply, manual_block("batch-reply", "text"));
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

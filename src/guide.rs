@@ -62,6 +62,14 @@ HOW AN AGENT WORKS A TASK
   on add (parent can then be left out); without either the node goes last. To add several nodes
   under an existing node (a plan for a task that exists), pass parent and children with no title.
 
+BATCH (several calls in one)
+  Two or more actions: make one batch call. steps is a list of {\"tool\": name, \"args\": {...}}, args being
+  what that tool takes alone; agent on the batch covers every step that takes one. Steps run in order and
+  each stands alone: one failing does not stop the rest or undo what ran, so read each line of the reply.
+  \"$N\" in an id argument (id, ids, parent, before, after, scope) is the node step N added; if step N
+  added none, the step using it is skipped. A read step gets its whole reply, a write one line. Use
+  separate calls when you must see a result before choosing the next action. At most 50 steps.
+
 FINDING LEFTOVER WORK
   next is a queue: it hides what sits under a held or waiting parent. search lists all of it. Leave
   query out and pass state: stalled (a claim ran out), claimed (a live claim), in_progress (both),
@@ -102,14 +110,20 @@ mod tests {
     use super::GUIDE;
     use crate::model::{Refinement, WorkType};
 
-    /// The guide must name every refinement, type and status the server accepts, so a new
-    /// value cannot ship without being explained.
     #[test]
     fn explains_hints() {
         assert!(GUIDE.contains("HINTS"));
         assert!(GUIDE.contains(crate::hints::PREFIX.trim_end()));
     }
 
+    #[test]
+    fn explains_batch() {
+        assert!(GUIDE.contains("BATCH"));
+        assert!(GUIDE.contains("$N"));
+    }
+
+    /// The guide must name every refinement, type and status the server accepts, so a new
+    /// value cannot ship without being explained.
     #[test]
     fn names_every_value_the_server_accepts() {
         for r in Refinement::ALL {

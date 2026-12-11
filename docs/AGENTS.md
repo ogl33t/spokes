@@ -116,6 +116,56 @@ All replies are plain text. Arguments are JSON. `agent` is optional on writes ex
 | `ask` | Hand the user a question; the task waits | `id`, `agent`, `question` |
 | `answer` | Record the user's reply in their words | `id`, `text` |
 
+### Batching
+
+| Tool | Use it for | Key arguments |
+| --- | --- | --- |
+| `batch` | Two or more of the calls above in one | `steps[]` of `{"tool", "args"}` (at most 50), `agent` |
+
+**Whenever you have two or more actions, send one `batch`.** It saves a round trip, and the reply text, for every action after the first.
+
+- `args` is exactly what that tool takes on its own. `agent` on the batch fills in every step that takes one and names none.
+- Steps run in order and each stands alone: a failing step does not stop the rest, and what already ran stays. Read every line of the reply.
+- `"$N"` in an id argument (`id`, `ids`, `parent`, `before`, `after`, `scope`) is the node that step N's `add` created. It is not replaced in text such as `title` or `notes`. If step N created nothing, the step using it is skipped.
+- Reads (`next`, `search`, `recent`, `get`, `guide`) answer in full under `## N tool`; writes answer in one line.
+- Use separate calls when you need to see a result before you can choose the next action (search first, then batch the writes).
+
+A worked example that runs as written: it makes its own scratch node, plans a step under it, does the step, and drops the scratch node.
+
+<!-- batch-example -->
+```json
+{
+  "agent": "opus-red",
+  "steps": [
+    {"tool": "add", "args": {"title": "Scratch: trying batch", "aliases": ["batch demo", "scratch node"], "ordered": true}},
+    {"tool": "add", "args": {"parent": "$1", "title": "Write the first step", "aliases": ["step one", "first demo step"]}},
+    {"tool": "claim", "args": {"id": "$2"}},
+    {"tool": "update", "args": {"id": "$2", "notes_append": "Done in the same call that made it."}},
+    {"tool": "set_status", "args": {"ids": ["$2"], "status": "done"}},
+    {"tool": "get", "args": {"id": "$1"}},
+    {"tool": "set_status", "args": {"ids": ["$1"], "status": "dropped"}}
+  ]
+}
+```
+
+The reply, from an empty tree (your ids will differ):
+
+<!-- batch-reply -->
+```text
+1 add SPOKE-2: ok
+2 add SPOKE-3: ok
+3 claim SPOKE-3: ok
+4 update SPOKE-3: ok
+5 set_status SPOKE-3: ok
+
+## 6 get
+SPOKE-2 task ordered (1/1)  Scratch: trying batch
+(top level)
+  1. SPOKE-3 done +notes  Write the first step
+
+7 set_status SPOKE-2: ok
+```
+
 Fields `add` doesn't take (`status`, `id`, `position`, `claimed_by`, ...) are refused by name and nothing is written. `update` doesn't take `children`; use `add` with `parent`.
 
 ## 6. Examples
@@ -237,7 +287,7 @@ Next: To take over a stalled task, claim it and read its notes (get notes: true)
 
 - Start with `next` (5 lines by default). Narrow with `scope` instead of raising `limit`.
 - `get` without `notes`/`history` is a few lines. Ask for `notes: true` only when you're about to work on the node; `depth` 2–3 only to plan.
-- Batch: one `add` for a whole plan, one `set_status` for many ids, several keywords in one `search`.
+- Two or more actions: one [`batch`](#batching). Within a step, still use one `add` for a whole plan, one `set_status` for many ids and several keywords in one `search`.
 - Don't re-read what a reply already told you: `add` returns the created ids, `set_status` names the next step.
 - Write short notes the next agent can act on: what's done, what's next, what failed.
 - Operators running benchmarks or scripts can set `SPOKES_HINTS=0` to drop `Next:` lines.

@@ -27,6 +27,7 @@ Spokes is one tree of to-dos. IDs look like SPOKE-12 (a bare 12 also works). The
 Areas (kind area: Home, Work) hold work forever and never finish; tasks get done or dropped. Nothing is deleted.
 Nothing closes over unfinished work: done or dropped is refused while anything under the node is unfinished.
 An ordered parent's children are steps: only the first unfinished one is actionable (marked <- next).
+- Two or more actions? Make one batch call, not one call each: its steps run in order, and \"$N\" in an id argument is the node step N added.
 - \"What should I do?\" -> next (scope narrows it to one subtree).
 - To find something (\"my server\"), search first, with several keywords at once: names, synonyms, likely spellings. A number or SPOKE-958 finds that node first. Nodes matching more of the rarer words rank first; much weaker matches are left out (match: \"any\" lists them, \"all\" needs every word) and the footer gives the offset for the next page. Each result shows its last 3 ancestors with ids, so you can add under one directly; ask the user only if it is truly ambiguous.
 - Search before adding, so the node lands under the right parent. add refuses a second unfinished node with the same title under one parent and names likely duplicates elsewhere.

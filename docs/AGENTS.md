@@ -116,6 +116,8 @@ All replies are plain text. Arguments are JSON. `agent` is optional on writes ex
 | `ask` | Hand the user a question; the task waits | `id`, `agent`, `question` |
 | `answer` | Record the user's reply in their words | `id`, `text` |
 
+Fields `add` doesn't take (`status`, `id`, `position`, `claimed_by`, ...) are refused by name and nothing is written. `update` doesn't take `children`; use `add` with `parent`.
+
 ### Batching
 
 | Tool | Use it for | Key arguments |
@@ -130,7 +132,7 @@ All replies are plain text. Arguments are JSON. `agent` is optional on writes ex
 - Reads (`next`, `search`, `recent`, `get`, `guide`) answer in full under `## N tool`; writes answer in one line.
 - Use separate calls when you need to see a result before you can choose the next action (search first, then batch the writes).
 
-A worked example that runs as written: it makes its own scratch node, plans a step under it, does the step, and drops the scratch node.
+A worked example that runs as written: it makes its own scratch node, plans a step under it, does the step, and drops the scratch node. Nothing is deleted, so both nodes stay in the tree, closed, at the top level: try it on a scratch server, or once. Put your own label in `agent`.
 
 <!-- batch-example -->
 ```json
@@ -165,8 +167,6 @@ SPOKE-2 task ordered (1/1)  Scratch: trying batch
 
 7 set_status SPOKE-2: ok
 ```
-
-Fields `add` doesn't take (`status`, `id`, `position`, `claimed_by`, ...) are refused by name and nothing is written. `update` doesn't take `children`; use `add` with `parent`.
 
 ## 6. Examples
 

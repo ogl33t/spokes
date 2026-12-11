@@ -14,6 +14,7 @@ use super::args::{
     RecentArgs, ReleaseArgs, SearchArgs, SetStatusArgs, UpdateArgs,
 };
 use crate::format::today_in;
+use crate::model::NodeId;
 use crate::store::{self, ToolResult};
 
 /// The most steps one batch runs. All of them hold the one SQLite lock in turn.
@@ -37,6 +38,12 @@ const TOOLS: [&str; 14] = [
     "guide",
 ];
 
+/// The arguments that name one node, where a step may write "$N" (SPOKE-859).
+const ID_FIELDS: [&str; 5] = ["id", "parent", "before", "after", "scope"];
+
+/// The arguments that list nodes, whose entries may each be "$N".
+const ID_LIST_FIELDS: [&str; 1] = ["ids"];
+
 /// The tools whose arguments take an `agent` label, so the batch's label fills it in.
 const TAKES_AGENT: [&str; 8] = [
     "add",
@@ -51,7 +58,7 @@ const TAKES_AGENT: [&str; 8] = [
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BatchArgs {
-    /// The calls to make, in order (at most 50). Each is {"tool": "update", "args": {...}}, where args is exactly what that tool takes on its own.
+    /// The calls to make, in order (at most 50). Each is {"tool": "update", "args": {...}}, where args is exactly what that tool takes on its own. In an id argument (id, ids, parent, before, after, scope), "$N" names the node step N created with add.
     #[schemars(with = "Vec<Step>")]
     pub steps: Vec<Value>,
     /// Your agent label, the same all session (e.g. "opus-red"). Used by every step that takes one and does not name its own. No need to mention it to the user.
@@ -149,7 +156,20 @@ impl Call {
 
     /// Runs the call. `tz` decides what "today" is.
     pub fn run(self, conn: &mut Connection, tz: chrono_tz::Tz) -> ToolResult {
-        match self {
+        self.run_noting_created(conn, tz).map(|(reply, _)| reply)
+    }
+
+    /// Runs the call, also returning the node it created, if it is an `add`: the top node
+    /// (see [`store::add_returning_top`]). A later batch step's "$N" names that node.
+    fn run_noting_created(
+        self,
+        conn: &mut Connection,
+        tz: chrono_tz::Tz,
+    ) -> Result<(String, Option<NodeId>), String> {
+        if let Call::Add(args) = self {
+            return store::add_returning_top(conn, args).map(|(reply, top)| (reply, Some(top)));
+        }
+        let reply = match self {
             Call::Guide(_) => Ok(crate::guide::GUIDE.to_string()),
             Call::Next(args) => store::next(conn, args, today_in(tz)),
             Call::Search(args) => store::search(conn, args, today_in(tz), tz),
@@ -164,8 +184,19 @@ impl Call {
             Call::Release(args) => store::release(conn, args, tz),
             Call::Ask(args) => store::ask(conn, args, tz),
             Call::Answer(args) => store::answer(conn, args, tz),
-        }
+        }?;
+        Ok((reply, None))
     }
+}
+
+/// How a step ended, kept so that a later step's "$N" can name what it created.
+enum Outcome {
+    /// It ran and created this node (an `add`).
+    Created(NodeId),
+    /// It ran and created no node; the tool is kept to say so.
+    Ran(String),
+    Failed,
+    Skipped,
 }
 
 /// Runs every step in order, each on its own; a failing step does not stop the rest.
@@ -181,49 +212,153 @@ pub fn run(conn: &mut Connection, args: BatchArgs, tz: chrono_tz::Tz) -> ToolRes
         ));
     }
     let agent = args.agent.as_deref();
-    let sections: Vec<String> = args
-        .steps
-        .into_iter()
-        .enumerate()
-        .map(|(i, step)| {
-            let n = i + 1;
-            let (tool, outcome) = run_step(conn, step, agent, tz);
-            match outcome {
-                Ok(text) => format!("## {n} {tool}\n{text}"),
-                Err(e) => format!("## {n} {tool}: failed\n{e}"),
-            }
-        })
-        .collect();
+    let total = args.steps.len();
+    let mut done: Vec<Outcome> = Vec::with_capacity(total);
+    let mut sections = Vec::with_capacity(total);
+    for (i, step) in args.steps.into_iter().enumerate() {
+        let n = i + 1;
+        let (tool, ran) = run_step(conn, step, agent, &done, total, tz);
+        let (section, outcome) = match ran {
+            Ran::Ok(text, created) => (
+                format!("## {n} {tool}\n{text}"),
+                created.map_or_else(|| Outcome::Ran(tool.clone()), Outcome::Created),
+            ),
+            Ran::Failed(e) => (format!("## {n} {tool}: failed\n{e}"), Outcome::Failed),
+            Ran::Skipped(why) => (format!("## {n} {tool}: skipped\n{why}"), Outcome::Skipped),
+        };
+        sections.push(section);
+        done.push(outcome);
+    }
     Ok(sections.join("\n\n"))
 }
 
+/// What became of one step.
+enum Ran {
+    /// Its reply, and the node it created if any.
+    Ok(String, Option<NodeId>),
+    Failed(String),
+    /// Not run: a "$N" in it named no node; the reason.
+    Skipped(String),
+}
+
 /// Runs one step. Returns the tool name to head its section with, and its outcome.
+/// `done` holds the outcomes of the steps before it, `total` counts every step.
 fn run_step(
     conn: &mut Connection,
     step: Value,
     agent: Option<&str>,
+    done: &[Outcome],
+    total: usize,
     tz: chrono_tz::Tz,
-) -> (String, ToolResult) {
+) -> (String, Ran) {
     let step: Step = match serde_json::from_value(step) {
         Ok(s) => s,
         Err(e) => {
             return (
                 "step".to_string(),
-                Err(format!(
+                Ran::Failed(format!(
                     "A step is {{\"tool\": ..., \"args\": {{...}}}} with the tool's own arguments under args: {e}. Nothing was run for this step."
                 )),
             );
         }
     };
-    let outcome = step_args(&step.tool, step.args, agent)
-        .and_then(|args| Call::parse(&step.tool, args))
-        .and_then(|call| call.run(conn, tz));
-    (step.tool, outcome)
+    let mut args = match step_args(&step.tool, step.args, agent) {
+        Ok(args) => args,
+        Err(e) => return (step.tool, Ran::Failed(e)),
+    };
+    // Resolved just before the step runs, so it sees every earlier step's outcome.
+    if let Err(why) = resolve_refs(&mut args, done, total) {
+        return (step.tool, Ran::Skipped(why));
+    }
+    let ran = match Call::parse(&step.tool, Value::Object(args))
+        .and_then(|call| call.run_noting_created(conn, tz))
+    {
+        Ok((reply, created)) => Ran::Ok(reply, created),
+        Err(e) => Ran::Failed(e),
+    };
+    (step.tool, ran)
+}
+
+/// Replaces each "$N" in the step's node-id arguments with the node step N created.
+/// `done` holds the earlier steps' outcomes, so this step is number `done.len() + 1`.
+/// Text arguments (title, notes...) are left as written. An Err is why the step is
+/// skipped: "$N" names a later step, no step, or one that failed, was skipped or made no node.
+fn resolve_refs(
+    args: &mut Map<String, Value>,
+    done: &[Outcome],
+    total: usize,
+) -> Result<(), String> {
+    for (key, value) in args.iter_mut() {
+        if ID_FIELDS.contains(&key.as_str()) {
+            resolve_one(key, value, done, total)?;
+        } else if ID_LIST_FIELDS.contains(&key.as_str())
+            && let Value::Array(items) = value
+        {
+            for item in items {
+                resolve_one(key, item, done, total)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `value` in place if it is a "$N" reference; any other value is left alone.
+fn resolve_one(key: &str, value: &mut Value, done: &[Outcome], total: usize) -> Result<(), String> {
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    let Some(n) = step_ref(text) else {
+        return Ok(());
+    };
+    let here = done.len() + 1;
+    let skipped = |why: String| {
+        Err(format!(
+            "{key} \"{text}\" {why}, so this step was not run and nothing was changed."
+        ))
+    };
+    if n == 0 || n > total {
+        return skipped(format!("names no step: steps are numbered 1 to {total}"));
+    }
+    if n >= here {
+        let which = if n == here {
+            "this step itself"
+        } else {
+            "a later step"
+        };
+        return skipped(format!(
+            "is a forward reference to {which}: \"$N\" can only name an earlier step"
+        ));
+    }
+    match &done[n - 1] {
+        Outcome::Created(id) => {
+            *value = Value::String(id.to_string());
+            Ok(())
+        }
+        Outcome::Ran(tool) => skipped(format!(
+            "names step {n}, a {tool}, which created no node (only add does)"
+        )),
+        Outcome::Failed => skipped(format!("names step {n}, which failed")),
+        Outcome::Skipped => skipped(format!("names step {n}, which was skipped")),
+    }
+}
+
+/// The step number in a "$N" reference, or None if `text` is not one.
+fn step_ref(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix('$')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Too many digits to be a step number is still a reference: to no step.
+    Some(digits.parse().unwrap_or(usize::MAX))
 }
 
 /// A step's arguments as an object, with the batch's agent label filled in where the tool
 /// takes one and the step names none.
-fn step_args(tool: &str, args: Option<Value>, agent: Option<&str>) -> Result<Value, String> {
+fn step_args(
+    tool: &str,
+    args: Option<Value>,
+    agent: Option<&str>,
+) -> Result<Map<String, Value>, String> {
     let mut map = match args {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map,
@@ -239,7 +374,7 @@ fn step_args(tool: &str, args: Option<Value>, agent: Option<&str>) -> Result<Val
     {
         map.insert("agent".to_string(), Value::String(agent.to_string()));
     }
-    Ok(Value::Object(map))
+    Ok(map)
 }
 
 #[cfg(test)]
@@ -436,6 +571,259 @@ mod tests {
             assert!(TOOLS.contains(&tool), "{tool}");
         }
         assert!(Call::parse("batch", json!({})).is_err());
+    }
+
+    /// The sections of a batch reply, each without its leading "## ".
+    fn sections(out: &str) -> Vec<String> {
+        out.strip_prefix("## ")
+            .expect(out)
+            .split("\n\n## ")
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The node count, so a test can tell that nothing was created.
+    fn nodes(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn later_steps_act_on_the_node_an_earlier_add_created() {
+        let (mut conn, dir) = temp_db("batch-refs");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "batch ref test"}},
+                {"tool": "claim", "args": {"id": "$1"}},
+                {"tool": "update", "args": {"id": "$1", "notes_append": "x"}},
+                {"tool": "set_status", "args": {"ids": ["$1"], "status": "dropped"}},
+            ]}),
+        )
+        .unwrap();
+        let s = sections(&out);
+        assert!(s[0].starts_with("1 add\nAdded SPOKE-3 "), "{out}");
+        assert!(s[1].starts_with("2 claim\nClaimed SPOKE-3 "), "{out}");
+        assert!(s[2].starts_with("3 update\n"), "{out}");
+        assert!(s[3].starts_with("4 set_status\n"), "{out}");
+        let node = notes(&mut conn, "SPOKE-3");
+        assert!(node.starts_with("SPOKE-3 task dropped"), "{node}");
+        assert!(node.contains("batch ref test"), "{node}");
+        assert!(node.contains("NOTES\nx"), "{node}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn steps_naming_a_refused_add_are_skipped_and_change_nothing() {
+        let (mut conn, dir) = temp_db("batch-refs-refused");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        call(
+            &mut conn,
+            "add",
+            json!({"parent": "SPOKE-2", "title": "Twin"}),
+        );
+        call(&mut conn, "add", json!({"title": "Other"}));
+        let before = notes(&mut conn, "SPOKE-2");
+        let other = notes(&mut conn, "SPOKE-4");
+        let count = nodes(&conn);
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "twin"}},
+                {"tool": "claim", "args": {"id": "$1"}},
+                {"tool": "update", "args": {"id": "SPOKE-4", "notes_append": "y", "after": "$1"}},
+                {"tool": "add", "args": {"parent": "$1", "title": "Under the twin"}},
+                {"tool": "set_status", "args": {"ids": ["SPOKE-4", "$1"], "status": "done"}},
+                {"tool": "get", "args": {"id": "$4"}},
+            ]}),
+        )
+        .unwrap();
+        let s = sections(&out);
+        assert_eq!(s.len(), 6, "{out}");
+        assert!(s[0].starts_with("1 add: failed\n"), "{out}");
+        for (i, tool) in [(1, "claim"), (2, "update"), (3, "add"), (4, "set_status")] {
+            let head = format!("{} {tool}: skipped\n", i + 1);
+            assert!(s[i].starts_with(&head), "{out}");
+            assert!(s[i].contains("\"$1\" names step 1, which failed"), "{out}");
+            assert!(s[i].contains("nothing was changed"), "{out}");
+        }
+        // A step naming a skipped step is skipped too.
+        assert!(
+            s[5].starts_with("6 get: skipped\nid \"$4\" names step 4, which was skipped"),
+            "{out}"
+        );
+        assert_eq!(nodes(&conn), count, "nothing was created");
+        assert_eq!(notes(&mut conn, "SPOKE-2"), before, "{out}");
+        assert_eq!(notes(&mut conn, "SPOKE-4"), other, "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reference_to_this_or_a_later_step_or_no_step_is_skipped() {
+        let (mut conn, dir) = temp_db("batch-refs-forward");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "One"}},
+                {"tool": "update", "args": {"id": "$3", "notes_append": "z"}},
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "Three"}},
+                {"tool": "update", "args": {"id": "$4", "notes_append": "z"}},
+                {"tool": "get", "args": {"id": "$0"}},
+                {"tool": "get", "args": {"id": "$9"}},
+                {"tool": "get", "args": {"id": "$99999999999999999999999"}},
+            ]}),
+        )
+        .unwrap();
+        let s = sections(&out);
+        assert!(
+            s[1].starts_with("2 update: skipped\nid \"$3\" is a forward reference to a later step"),
+            "{out}"
+        );
+        assert!(s[2].starts_with("3 add\nAdded SPOKE-4 "), "{out}");
+        assert!(
+            s[3].starts_with(
+                "4 update: skipped\nid \"$4\" is a forward reference to this step itself"
+            ),
+            "{out}"
+        );
+        for section in &s[4..7] {
+            assert!(
+                section.contains("names no step: steps are numbered 1 to 7"),
+                "{out}"
+            );
+        }
+        // Step 3's node got no note: the forward reference did not run late.
+        assert!(!notes(&mut conn, "SPOKE-4").contains("NOTES"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_nested_add_resolves_to_its_top_node() {
+        let (mut conn, dir) = temp_db("batch-refs-nested");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "Plan", "children": [
+                    {"title": "Step A", "children": [{"title": "Deep"}]},
+                    {"title": "Step B"},
+                ]}},
+                {"tool": "update", "args": {"id": "$1", "notes_append": "on the plan"}},
+            ]}),
+        )
+        .unwrap();
+        assert!(out.contains("Added SPOKE-3 task  Plan"), "{out}");
+        let plan = notes(&mut conn, "SPOKE-3");
+        assert!(plan.contains("on the plan"), "{plan}");
+        for child in ["SPOKE-4", "SPOKE-5", "SPOKE-6"] {
+            assert!(!notes(&mut conn, child).contains("NOTES"), "{child}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_titleless_add_resolves_to_its_first_child() {
+        let (mut conn, dir) = temp_db("batch-refs-children");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "children": [
+                    {"title": "First"},
+                    {"title": "Second"},
+                ]}},
+                {"tool": "update", "args": {"id": "$1", "notes_append": "on the first"}},
+            ]}),
+        )
+        .unwrap();
+        assert!(out.contains("SPOKE-3 task  First"), "{out}");
+        assert!(notes(&mut conn, "SPOKE-3").contains("on the first"));
+        assert!(!notes(&mut conn, "SPOKE-4").contains("NOTES"));
+        assert!(!notes(&mut conn, "SPOKE-2").contains("NOTES"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_id_argument_resolves_and_text_is_left_as_written() {
+        let (mut conn, dir) = temp_db("batch-refs-fields");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        call(&mut conn, "add", json!({"title": "Elsewhere"}));
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "add", "args": {"parent": "SPOKE-2", "title": "Anchor"}},
+                {"tool": "add", "args": {"parent": "$1", "title": "$1 literal", "notes": "see $1"}},
+                {"tool": "add", "args": {"before": "$1", "title": "Before anchor"}},
+                {"tool": "add", "args": {"after": "$1", "title": "After anchor"}},
+                {"tool": "move", "args": {"id": "$4", "parent": "SPOKE-3"}},
+                {"tool": "focus", "args": {"id": "$1"}},
+                {"tool": "focus", "args": {"id": "$3", "before": "$1"}},
+                {"tool": "search", "args": {"query": "literal", "scope": "$1"}},
+                {"tool": "next", "args": {"scope": "$1"}},
+                {"tool": "recent", "args": {"scope": "$1"}},
+                {"tool": "update", "args": {"id": "$2", "notes_append": "$2 stays"}},
+                {"tool": "set_status", "args": {"ids": ["$2", "$3"], "status": "done"}},
+            ]}),
+        )
+        .unwrap();
+        let s = sections(&out);
+        assert!(
+            s.iter()
+                .all(|x| !x.contains(": skipped") && !x.contains(": failed")),
+            "{out}"
+        );
+        // parent, before and after named the anchor, SPOKE-4.
+        assert!(
+            s[1].contains("Added SPOKE-5 task  $1 literal  (under SPOKE-4 Anchor)"),
+            "{out}"
+        );
+        assert!(s[2].contains("before SPOKE-4 Anchor"), "{out}");
+        assert!(s[3].contains("after SPOKE-4 Anchor"), "{out}");
+        assert!(s[4].contains("SPOKE-7"), "{out}");
+        assert!(s[7].contains("SPOKE-5"), "{out}");
+        let child = notes(&mut conn, "SPOKE-5");
+        assert!(child.starts_with("SPOKE-5 task done"), "{child}");
+        assert!(child.contains("$1 literal"), "{child}");
+        assert!(child.contains("see $1"), "{child}");
+        assert!(child.contains("$2 stays"), "{child}");
+        assert!(notes(&mut conn, "SPOKE-6").starts_with("SPOKE-6 task done"));
+        let moved = call(&mut conn, "get", json!({"id": "SPOKE-7"}));
+        assert!(moved.contains("Elsewhere (SPOKE-3)"), "{moved}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_step_that_created_no_node_cannot_be_named() {
+        let (mut conn, dir) = temp_db("batch-refs-nothing");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"steps": [
+                {"tool": "get", "args": {"id": "SPOKE-2"}},
+                {"tool": "update", "args": {"id": "$1", "notes_append": "never"}},
+            ]}),
+        )
+        .unwrap();
+        let s = sections(&out);
+        assert!(
+            s[1].starts_with(
+                "2 update: skipped\nid \"$1\" names step 1, a get, which created no node"
+            ),
+            "{out}"
+        );
+        assert!(!notes(&mut conn, "SPOKE-2").contains("never"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_dollar_that_is_not_a_step_number_is_passed_through() {
+        for text in ["$", "$x", "$1a", "1", "SPOKE-1", " $1"] {
+            assert_eq!(step_ref(text), None, "{text}");
+        }
+        assert_eq!(step_ref("$12"), Some(12));
+        assert_eq!(step_ref("$012"), Some(12));
     }
 
     #[test]

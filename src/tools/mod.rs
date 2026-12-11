@@ -196,7 +196,7 @@ impl Spokes {
     }
 
     #[tool(
-        description = "Run several Spokes tool calls in one call, in order. steps is a list of {\"tool\": name, \"args\": {...}}, where args is exactly what that tool takes on its own. Each step commits or fails on its own: a failing step does not stop the rest, and earlier steps stay applied. The reply has one section per step, headed with its number and tool, holding that tool's reply or its error. At most 50 steps; batch cannot run inside batch. agent fills in every step that takes one and names none."
+        description = "Run several Spokes tool calls in one call, in order. steps is a list of {\"tool\": name, \"args\": {...}}, where args is exactly what that tool takes on its own. Each step commits or fails on its own: a failing step does not stop the rest, and earlier steps stay applied. The reply has one section per step, headed with its number and tool, holding that tool's reply or its error. A later step can name a node an earlier add created as \"$N\" (N = that step's number) in any id argument (id, ids, parent, before, after, scope); if step N failed, was skipped or created no node, the step using it is skipped and says why. At most 50 steps; batch cannot run inside batch. agent fills in every step that takes one and names none."
     )]
     async fn batch(&self, Parameters(args): Parameters<BatchArgs>) -> ToolResult {
         let tz = self.tz;

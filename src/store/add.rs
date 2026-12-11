@@ -41,6 +41,13 @@ struct Clean {
 }
 
 pub fn add(conn: &mut Connection, args: AddArgs) -> ToolResult {
+    add_returning_top(conn, args).map(|(reply, _)| reply)
+}
+
+/// [`add`], also returning the top node it created: the add's own node, or without a
+/// title (children straight under an existing parent) the first of those children.
+/// A batch step's "$N" resolves to it (SPOKE-859).
+pub fn add_returning_top(conn: &mut Connection, args: AddArgs) -> Result<(String, NodeId), String> {
     let parent_arg = args.parent.as_ref().map(|p| p.parse()).transpose()?;
     let before = args.before.as_ref().map(|p| p.parse()).transpose()?;
     let after = args.after.as_ref().map(|p| p.parse()).transpose()?;
@@ -281,7 +288,7 @@ pub fn add(conn: &mut Connection, args: AddArgs) -> ToolResult {
         line.push('\n');
         line.push_str(&hint);
     }
-    Ok(line)
+    Ok((line, top))
 }
 
 /// Whether the call adds children straight under an existing parent: no title, but

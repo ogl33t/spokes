@@ -17,7 +17,7 @@ mod status;
 mod update;
 pub mod view;
 
-pub use add::add;
+pub use add::{add, add_returning_top};
 pub use claims::{answer, ask, claim, release};
 pub use focus::focus;
 pub use get::get;

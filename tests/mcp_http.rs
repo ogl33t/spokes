@@ -184,6 +184,7 @@ async fn walking_skeleton_over_http() {
             "add",
             "answer",
             "ask",
+            "batch",
             "claim",
             "focus",
             "get",
@@ -738,6 +739,100 @@ async fn add_children_to_an_existing_parent_over_http() {
     // The schema no longer requires title, so the tool list must still say how to use it.
     let tools = mcp.rpc("tools/list", json!({})).await.to_string();
     assert!(tools.contains("leave title out"), "{tools}");
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// SPOKE-858: the batch tool over MCP. Steps run in order and each on its own; the
+/// schema lists the tools a step may name.
+#[tokio::test]
+async fn batch_over_http() {
+    let dir = temp_dir("batch");
+    let server = start(&dir.join("spokes.db")).await;
+    let mcp = Mcp::new(server.addr);
+
+    let tools = mcp.rpc("tools/list", json!({})).await;
+    let batch = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "batch")
+        .expect("batch is listed");
+    let schema = batch["inputSchema"].to_string();
+    for tool in [
+        "next",
+        "search",
+        "recent",
+        "focus",
+        "get",
+        "add",
+        "update",
+        "set_status",
+        "move",
+        "claim",
+        "release",
+        "ask",
+        "answer",
+        "guide",
+    ] {
+        assert!(schema.contains(&format!("\"{tool}\"")), "{tool}: {schema}");
+    }
+
+    let parent = add_node(&mcp, json!({"title": "Parent", "agent": "t"})).await;
+    add_node(
+        &mcp,
+        json!({"parent": parent, "title": "Open child", "agent": "t"}),
+    )
+    .await;
+    let target = add_node(&mcp, json!({"title": "Notes target", "agent": "t"})).await;
+    let refusal = err(
+        &mcp,
+        "set_status",
+        json!({"ids": [parent], "status": "done", "agent": "t"}),
+    )
+    .await;
+
+    let out = mcp
+        .ok(
+            "batch",
+            json!({"agent": "t", "steps": [
+                {"tool": "get", "args": {"id": "SPOKE-1"}},
+                {"tool": "update", "args": {"id": target, "notes_append": "batched line"}},
+                {"tool": "set_status", "args": {"ids": [parent], "status": "done"}},
+                {"tool": "nope"},
+                {"tool": "batch", "args": {"steps": []}},
+                {"tool": "get", "args": {"id": target, "notes": true}},
+            ]}),
+        )
+        .await;
+    let sections: Vec<&str> = out.split("\n\n## ").collect();
+    assert_eq!(sections.len(), 6, "{out}");
+    assert!(
+        sections[0].starts_with("## 1 get\nSPOKE-1 area  To do"),
+        "{out}"
+    );
+    assert!(sections[1].starts_with("2 update\n"), "{out}");
+    assert_eq!(sections[2], format!("3 set_status: failed\n{refusal}"));
+    assert!(
+        sections[3].starts_with("4 nope: failed\nUnknown tool"),
+        "{out}"
+    );
+    assert!(sections[4].starts_with("5 batch: failed\n"), "{out}");
+    assert!(sections[5].contains("batched line"), "{out}");
+    assert!(
+        mcp.ok("get", json!({"id": target, "notes": true}))
+            .await
+            .contains("batched line")
+    );
+
+    let step = json!({"tool": "get", "args": {"id": "SPOKE-1"}});
+    let (refused, is_error) = mcp.call("batch", json!({"steps": vec![step; 51]})).await;
+    assert!(is_error, "{refused}");
+    assert!(
+        refused.contains("at most 50 steps; this one has 51"),
+        "{refused}"
+    );
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);

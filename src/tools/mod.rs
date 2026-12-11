@@ -1,6 +1,7 @@
 //! The MCP surface: tool definitions, descriptions and server instructions.
 
 pub mod args;
+pub mod batch;
 
 use std::sync::{Arc, Mutex};
 
@@ -10,12 +11,12 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use rusqlite::Connection;
 
-use crate::format::today_in;
-use crate::store::{self, ToolResult};
+use crate::store::ToolResult;
 use args::{
     AddArgs, AnswerArgs, AskArgs, ClaimArgs, FocusArgs, GetArgs, GuideArgs, MoveArgs, NextArgs,
     RecentArgs, ReleaseArgs, SearchArgs, SetStatusArgs, UpdateArgs,
 };
+use batch::{BatchArgs, Call};
 
 /// The one SQLite connection, shared by every request.
 pub type Db = Arc<Mutex<Connection>>;
@@ -88,73 +89,74 @@ impl Spokes {
         })
     }
 
+    /// Runs one tool call through [`Call::run`], the one map from a tool to its store
+    /// operation, so a tool behaves the same alone and as a batch step.
+    async fn call(&self, call: Call) -> ToolResult {
+        let tz = self.tz;
+        self.run(move |c| call.run(c, tz)).await
+    }
+
     #[tool(
         description = "Explains every field and state in one page: status, refinement, type, ordered steps, how to work a task. Call it once if unsure what a state means; it changes nothing."
     )]
-    async fn guide(&self, Parameters(_args): Parameters<GuideArgs>) -> ToolResult {
-        Ok(crate::guide::GUIDE.to_string())
+    async fn guide(&self, Parameters(args): Parameters<GuideArgs>) -> ToolResult {
+        self.call(Call::Guide(args)).await
     }
 
     #[tool(
         description = "What to work on next, one line per work item: what needs the user, the focus list, what is due or overdue, then open work by priority level, and a few stale items. Use scope to look under one node, type or refinement to filter."
     )]
     async fn next(&self, Parameters(args): Parameters<NextArgs>) -> ToolResult {
-        let today = today_in(self.tz);
-        self.run(move |c| store::next(c, args, today)).await
+        self.call(Call::Next(args)).await
     }
 
     #[tool(
         description = "Find nodes by keywords. Pass several at once as alternatives (\"server homelab nas proxmox\"): names, synonyms, likely spellings. Tolerates typos. A node id (958, SPOKE-958) puts that node first. Each result shows its path (last 3 ancestors with ids; full_paths for all). Nodes matching more of the rarer words rank first and much weaker matches are left out (match: \"any\" for all, \"all\" to need every word). Search before adding. type, refinement and tracked filter; with an empty query they list every match. To find leftover work, filter by state (stalled, claimed, in_progress, waiting, open, children_done, under_closed), claimed_by or untouched_days: it also lists tasks under held or waiting parents, with the holder and claim expiry."
     )]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> ToolResult {
-        let today = today_in(self.tz);
-        let tz = self.tz;
-        self.run(move |c| store::search(c, args, today, tz)).await
+        self.call(Call::Search(args)).await
     }
 
     #[tool(
         description = "The most recently added nodes, newest first, by creation time, each with id, title, path and when it was added. Use for \"the last thing I added\" or \"start the spoke I just added\", then claim or get the id."
     )]
     async fn recent(&self, Parameters(args): Parameters<RecentArgs>) -> ToolResult {
-        let tz = self.tz;
-        self.run(move |c| store::recent(c, args, tz)).await
+        self.call(Call::Recent(args)).await
     }
 
     #[tool(
         description = "Put a node (any depth) on the short global ranked focus list, move it (rank 1 = top, or before/after another entry), or take it off (remove: true). Keep the list to about 10."
     )]
     async fn focus(&self, Parameters(args): Parameters<FocusArgs>) -> ToolResult {
-        self.run(move |c| store::focus(c, args)).await
+        self.call(Call::Focus(args)).await
     }
 
     #[tool(
         description = "Show one node, its path (last 3 ancestors with ids; full_paths for all), who holds it, and an outline of its children (depth levels, default 1). Ordered steps are numbered and the actionable one is marked <- next. Notes only with notes: true; recent history with history: true."
     )]
     async fn get(&self, Parameters(args): Parameters<GetArgs>) -> ToolResult {
-        let tz = self.tz;
-        self.run(move |c| store::get(c, args, tz)).await
+        self.call(Call::Get(args)).await
     }
 
     #[tool(
         description = "Create a task or area under a parent (default: the root), or a whole plan in one call via nested children (set ordered: true on the parent for sequential steps). To add several nodes under a parent that already exists, pass parent and children and leave title out: they go in in order, in one call, and the reply lists each new id. Returns the created tree: each new node's id, kind and title, indented by depth. before or after (a sibling id) places the new node next to it, and then parent may be omitted; without either it goes last. Include 2 to 5 aliases. A second unfinished node with the same title (case and punctuation ignored) under the same parent is refused, naming the one that exists; the reply lists likely duplicates elsewhere. Optional type (bug, feature, chore, idea, epic, spike) and refinement (idea, brainstormed, understood, planned, ready) per node, and tracked: true to mark one the user follows. A field add does not take (status, position...) is refused by name and nothing is created."
     )]
     async fn add(&self, Parameters(args): Parameters<AddArgs>) -> ToolResult {
-        self.run(move |c| store::add(c, args)).await
+        self.call(Call::Add(args)).await
     }
 
     #[tool(
         description = "Change a node's fields (title, kind, ordered, priority, type, refinement, tracked, due, defer_until, aliases), replace its notes, append to them with notes_append, or append the user's words with source_append (the source itself is never replaced)."
     )]
     async fn update(&self, Parameters(args): Parameters<UpdateArgs>) -> ToolResult {
-        self.run(move |c| store::update(c, args)).await
+        self.call(Call::Update(args)).await
     }
 
     #[tool(
         description = "Mark nodes done, dropped (won't do; there is no delete) or open (reopen). A node closes (done or dropped) only when nothing under it is unfinished: finish, drop or move what is under it first, or pass those ids in the same call; the refusal lists them and says which are claimed or waiting. Close only what is really finished or no longer wanted. Reopening needs the nodes above it open too (pass them together). Areas can be dropped but never done. A repeating task marked done comes back with its next due date; dropping it stops it."
     )]
     async fn set_status(&self, Parameters(args): Parameters<SetStatusArgs>) -> ToolResult {
-        let today = today_in(self.tz);
-        self.run(move |c| store::set_status(c, args, today)).await
+        self.call(Call::SetStatus(args)).await
     }
 
     #[tool(
@@ -162,39 +164,43 @@ impl Spokes {
         description = "Reparent a node (parent) and/or reorder it among its siblings (before or after a sibling id). Its id and children come with it."
     )]
     async fn move_node(&self, Parameters(args): Parameters<MoveArgs>) -> ToolResult {
-        self.run(move |c| store::move_node(c, args)).await
+        self.call(Call::Move(args)).await
     }
 
     #[tool(
         description = "Take a task before working on it: it leaves next for everyone else until you finish (set_status done), release or ask. The lease (default 60 min) renews with every write you make on it. Refused only if another agent holds that same task; claims above or below it do not block it. Claiming a task with open children names them: claim the one you are working on too."
     )]
     async fn claim(&self, Parameters(args): Parameters<ClaimArgs>) -> ToolResult {
-        let tz = self.tz;
-        self.run(move |c| store::claim(c, args, tz)).await
+        self.call(Call::Claim(args)).await
     }
 
     #[tool(
         description = "Give a claimed task back without finishing it. It returns to the queue; the note (where you got to, why) is added to its notes."
     )]
     async fn release(&self, Parameters(args): Parameters<ReleaseArgs>) -> ToolResult {
-        let tz = self.tz;
-        self.run(move |c| store::release(c, args, tz)).await
+        self.call(Call::Release(args)).await
     }
 
     #[tool(
         description = "Hand a question to the user instead of guessing. The task waits at the top of next under NEEDS YOU until answered; stop work on it."
     )]
     async fn ask(&self, Parameters(args): Parameters<AskArgs>) -> ToolResult {
-        let tz = self.tz;
-        self.run(move |c| store::ask(c, args, tz)).await
+        self.call(Call::Ask(args)).await
     }
 
     #[tool(
         description = "Record the user's reply to a waiting task's question. The Q&A is added to its notes and the task is open again for an agent to claim."
     )]
     async fn answer(&self, Parameters(args): Parameters<AnswerArgs>) -> ToolResult {
+        self.call(Call::Answer(args)).await
+    }
+
+    #[tool(
+        description = "Run several Spokes tool calls in one call, in order. steps is a list of {\"tool\": name, \"args\": {...}}, where args is exactly what that tool takes on its own. Each step commits or fails on its own: a failing step does not stop the rest, and earlier steps stay applied. The reply has one section per step, headed with its number and tool, holding that tool's reply or its error. At most 50 steps; batch cannot run inside batch. agent fills in every step that takes one and names none."
+    )]
+    async fn batch(&self, Parameters(args): Parameters<BatchArgs>) -> ToolResult {
         let tz = self.tz;
-        self.run(move |c| store::answer(c, args, tz)).await
+        self.run(move |c| batch::run(c, args, tz)).await
     }
 }
 

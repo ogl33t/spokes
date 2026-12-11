@@ -17,14 +17,16 @@ version_read() {
     text=$(cat Cargo.toml)
   fi
   printf '%s\n' "$text" |
-    sed -n '/^\[package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' | head -n1
+    sed -n '/^\[package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' | head -n1
 }
 
 # Writes a new version to Cargo.toml and to this package's entry in Cargo.lock.
 version_write() {
   local new="$1"
-  sed -i '/^\[package\]/,/^\[/{s/^version *= *"[^"]*"/version = "'"$new"'"/}' Cargo.toml
-  sed -i '/^name = "'"$PACKAGE"'"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/}' Cargo.lock
+  # -i.bak and a ';' before each '}' work in both GNU and BSD (macOS) sed.
+  sed -i.bak '/^\[package\]/,/^\[/{s/^version *= *"[^"]*"/version = "'"$new"'"/;}' Cargo.toml
+  sed -i.bak '/^name = "'"$PACKAGE"'"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' Cargo.lock
+  rm -f Cargo.toml.bak Cargo.lock.bak
 }
 
 # The files version_write touches.

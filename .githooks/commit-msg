@@ -22,7 +22,7 @@ done
 git diff --cached --name-only | has_code_change || exit 0
 
 message=$(grep -v '^#' "$1" || true)
-subject=$(printf '%s\n' "$message" | sed -n '/./{p;q}')
+subject=$(printf '%s\n' "$message" | sed -n '/./{p;q;}')
 if printf '%s\n' "$subject" | grep -Eq '^[a-zA-Z]+(\([^)]*\))?!:' ||
   printf '%s\n' "$message" | grep -q '^BREAKING CHANGE:'; then
   echo major >"$marker"

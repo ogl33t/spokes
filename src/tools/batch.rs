@@ -253,21 +253,16 @@ pub fn run(conn: &mut Connection, args: BatchArgs, tz: chrono_tz::Tz) -> ToolRes
     let mut done: Vec<Outcome> = Vec::with_capacity(total);
     let mut reply = String::new();
     let mut after_section = false;
-    let mut hints = Hints::default();
+    // The one hint to end with. It describes the tree as its step left it, so any later
+    // write drops it: that write may have made it wrong (a "claim it" after the claim,
+    // an "all steps are done" after one was reopened).
+    let mut hint = None;
     for (i, step) in args.steps.into_iter().enumerate() {
         let (step, mut made) = hints::set_aside(|| run_step(conn, step, agent, &done, total, tz));
-        if let Ran::Ok(report) = &step.ran
-            && !step.is_read()
-        {
-            hints.overtake(&[&step.ids[..], &step.parent[..], &report.created[..]].concat());
+        if matches!(step.ran, Ran::Ok(_)) && !step.is_read() {
+            hint = None;
         }
-        if let Some(line) = made.pop() {
-            let created = match &step.ran {
-                Ran::Ok(report) => &report.created[..],
-                _ => &[],
-            };
-            hints.keep(line, [&step.ids[..], created].concat());
-        }
+        hint = made.pop().or(hint);
         let entry = step.entry(i + 1);
         // Write lines run together; a section is set off by a blank line.
         if !reply.is_empty() {
@@ -282,52 +277,20 @@ pub fn run(conn: &mut Connection, args: BatchArgs, tz: chrono_tz::Tz) -> ToolRes
         reply.push_str(&entry);
         done.push(step.outcome());
     }
-    if let Some(line) = hints.last() {
+    if let Some(line) = hint {
         reply.push_str(if after_section { "\n\n" } else { "\n" });
         reply.push_str(&line);
     }
     Ok(reply)
 }
 
-/// The hints a batch could still end with. A hint is about the state at its step, so a
-/// later write on a node it concerns overtakes it (a "claim it" after the claim).
-#[derive(Default)]
-struct Hints(Vec<(String, Vec<NodeId>)>);
-
-impl Hints {
-    /// Holds `line`, which concerns its step's nodes and the ones it names.
-    fn keep(&mut self, line: String, mut about: Vec<NodeId>) {
-        about.extend(
-            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                .filter(|word| word.starts_with("SPOKE-"))
-                .filter_map(|word| word.parse::<NodeId>().ok()),
-        );
-        self.0.push((line, about));
-    }
-
-    /// Drops what a write on `written` overtakes. A hint about no node in particular
-    /// ("claim the one you pick") is overtaken by any write.
-    fn overtake(&mut self, written: &[NodeId]) {
-        self.0
-            .retain(|(_, about)| !about.is_empty() && !about.iter().any(|id| written.contains(id)));
-    }
-
-    /// The latest hint left standing.
-    fn last(mut self) -> Option<String> {
-        self.0.pop().map(|(line, _)| line)
-    }
-}
-
 /// One step after it was tried.
 struct Tried {
     /// The tool it named, or "step" if it was not a step at all.
     tool: String,
-    /// The nodes its `id` or `ids` argument names, as far as they could be read.
-    ids: Vec<NodeId>,
-    /// Those arguments as the reply's line shows them: an unresolved "$N" stays.
+    /// The nodes its `id` or `ids` argument names, as the reply's line shows them: an
+    /// unresolved "$N" stays.
     named: Vec<String>,
-    /// The node its `parent` argument names.
-    parent: Vec<NodeId>,
     ran: Ran,
 }
 
@@ -344,9 +307,7 @@ impl Tried {
     fn unread(tool: &str, why: String) -> Tried {
         Tried {
             tool: tool.to_string(),
-            ids: Vec::new(),
             named: Vec::new(),
-            parent: Vec::new(),
             ran: Ran::Failed(why),
         }
     }
@@ -354,22 +315,17 @@ impl Tried {
     fn new(tool: String, args: &Map<String, Value>, ran: Ran) -> Tried {
         let id = args.get("id").into_iter();
         let ids = args.get("ids").and_then(Value::as_array);
-        let mut tried = Tried {
-            tool,
-            ids: Vec::new(),
-            named: Vec::new(),
-            parent: args.get("parent").and_then(node_id).into_iter().collect(),
-            ran,
-        };
-        for value in id.chain(ids.into_iter().flatten()) {
-            if let Some(id) = node_id(value) {
-                tried.ids.push(id);
-                tried.named.push(id.to_string());
-            } else if let Some(text) = value.as_str().filter(|t| step_ref(t).is_some()) {
-                tried.named.push(text.to_string());
-            }
-        }
-        tried
+        let named = id
+            .chain(ids.into_iter().flatten())
+            .filter_map(|value| match node_id(value) {
+                Some(id) => Some(id.to_string()),
+                None => value
+                    .as_str()
+                    .filter(|t| step_ref(t).is_some())
+                    .map(str::to_string),
+            })
+            .collect();
+        Tried { tool, named, ran }
     }
 
     fn is_read(&self) -> bool {
@@ -781,57 +737,50 @@ mod tests {
     }
 
     #[test]
-    fn the_end_hint_is_never_one_a_later_step_overtook() {
+    fn the_end_hint_is_dropped_by_any_later_write() {
         let (mut conn, dir) = temp_db("batch-hints");
-        call(&mut conn, "add", json!({"title": "One"}));
-        call(&mut conn, "add", json!({"title": "Two"}));
-        // "Claim it" after the claim would be wrong.
-        let out = batch(
+        call(
             &mut conn,
-            json!({"agent": "red", "steps": [
-                {"tool": "update", "args": {"id": 2, "notes_append": "x"}},
-                {"tool": "claim", "args": {"id": 2}},
+            "add",
+            json!({"title": "Ladder", "ordered": true, "children": [
+                {"title": "A"}, {"title": "B"}, {"title": "C"},
             ]}),
-        )
-        .unwrap();
-        assert_eq!(out, "1 update SPOKE-2: ok\n2 claim SPOKE-2: ok");
-        // One about another node still stands after it.
-        let out = batch(
-            &mut conn,
-            json!({"agent": "red", "steps": [
-                {"tool": "update", "args": {"id": 3, "notes_append": "x"}},
-                {"tool": "release", "args": {"id": 2, "note": "done for now"}},
-            ]}),
-        )
-        .unwrap();
-        assert_eq!(
-            out,
-            format!(
-                "1 update SPOKE-3: ok\n2 release SPOKE-2: ok\n{}{}",
-                hints::PREFIX,
-                hints::CLAIM_ON_NOTES
-            )
         );
-        // Of several, only the latest is given.
+        call(
+            &mut conn,
+            "set_status",
+            json!({"ids": [3], "status": "done"}),
+        );
+        // Reopening A makes "C is the next step" wrong.
         let out = batch(
             &mut conn,
-            json!({"agent": "red", "steps": [
-                {"tool": "update", "args": {"id": 3, "notes_append": "x"}},
-                {"tool": "ask", "args": {"id": 2, "question": "Which?"}},
+            json!({"steps": [
+                {"tool": "set_status", "args": {"ids": [4], "status": "done"}},
+                {"tool": "set_status", "args": {"ids": [3], "status": "open"}},
             ]}),
         )
         .unwrap();
-        assert_eq!(
-            out,
-            "1 update SPOKE-3: ok\n2 ask SPOKE-2: ok\n\
-             Next: When the user replies, record it with answer on SPOKE-2."
+        assert_eq!(out, "1 set_status SPOKE-4: ok\n2 set_status SPOKE-3: ok");
+        // Reads and failed writes change nothing, so an earlier hint still holds.
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "ask", "args": {"id": 3, "question": "Which?"}},
+                {"tool": "get", "args": {"id": 1}},
+                {"tool": "claim", "args": {"id": 99}},
+            ]}),
+        )
+        .unwrap();
+        assert!(
+            out.ends_with("\nNext: When the user replies, record it with answer on SPOKE-3."),
+            "{out}"
         );
-        // The queue's footer names no node, so any write overtakes it.
+        // The queue's footer goes once something is claimed.
         let out = batch(
             &mut conn,
             json!({"agent": "red", "steps": [
                 {"tool": "next"},
-                {"tool": "claim", "args": {"id": 3}},
+                {"tool": "claim", "args": {"id": 5}},
             ]}),
         )
         .unwrap();

@@ -11,13 +11,31 @@
 //! reply text, so a line the user wrote that starts with "Next: " always comes back
 //! (SPOKE-1110).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::model::{Kind, Node, NodeId, ROOT_ID, Status, id_ranges};
 
 thread_local! {
     /// Whether [`hint`] makes hints on this thread. On unless [`with_enabled`] says off.
     static ENABLED: Cell<bool> = const { Cell::new(true) };
+    /// Where [`hint`] puts its hints inside [`set_aside`], instead of handing them back.
+    static ASIDE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f`, setting aside the hints it makes: its replies get none, and they come back
+/// beside its result, oldest first. For `batch`, which gives one hint for many calls
+/// (SPOKE-860).
+pub fn set_aside<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASIDE.with(|a| a.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(ASIDE.with(|a| a.replace(Some(Vec::new()))));
+    let result = f();
+    let hints = ASIDE.with(|a| a.take()).unwrap_or_default();
+    (result, hints)
 }
 
 /// Runs `f` with hints on or off on this thread, and restores the previous setting
@@ -123,7 +141,8 @@ pub const AGENT_ON_ADD: &str =
 const LISTED: usize = 3;
 
 /// The hint for an action, as one line starting with [`PREFIX`], or `None` when the state
-/// does not call for one, or hints are off ([`with_enabled`]).
+/// does not call for one, hints are off ([`with_enabled`]), or it was set aside
+/// ([`set_aside`]).
 pub fn hint(action: &Action<'_>) -> Option<String> {
     if !ENABLED.with(Cell::get) {
         return None;
@@ -190,7 +209,14 @@ pub fn hint(action: &Action<'_>) -> Option<String> {
             }
         }
     };
-    Some(format!("{PREFIX}{text}"))
+    let line = format!("{PREFIX}{text}");
+    ASIDE.with(|a| match a.borrow_mut().as_mut() {
+        Some(aside) => {
+            aside.push(line);
+            None
+        }
+        None => Some(line),
+    })
 }
 
 /// A move matters when it changes which step of an ordered task comes next, or takes the
@@ -826,6 +852,21 @@ mod tests {
             }];
             assert_eq!(hint(&Action::Moved { parents: &one }), None);
         }
+    }
+
+    #[test]
+    fn set_aside_keeps_hints_out_of_replies_and_gives_them_back() {
+        let asked = node(4, "Ask");
+        let action = Action::Asked { node: &asked };
+        let line = hint(&action).unwrap();
+        let (inside, aside) = set_aside(|| hint(&action));
+        assert_eq!((inside, aside), (None, vec![line.clone()]));
+        // Hints that are off are not made at all, so none are set aside.
+        let (_, aside) = with_enabled(false, || set_aside(|| hint(&action)));
+        assert!(aside.is_empty());
+        // Afterwards, and after a panic, hints go to the caller again.
+        let _ = std::panic::catch_unwind(|| set_aside(|| panic!("mid-call")));
+        assert_eq!(hint(&action), Some(line));
     }
 
     #[test]

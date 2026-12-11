@@ -1,8 +1,12 @@
 //! The `batch` tool: many tool calls in one MCP call (SPOKE-857).
 //!
 //! [`Call`] is the one map from a tool to its store operation. The MCP tool methods and
-//! batch steps both run through [`Call::run`], so a step behaves exactly as the tool does
-//! on its own: the same argument types, the same transaction, the same reply.
+//! batch steps both run through [`Call::report`], so a step behaves exactly as the tool
+//! does on its own: the same argument types, the same transaction, the same errors.
+//!
+//! The batch reply is shorter than the calls' own (SPOKE-860): a read step keeps its
+//! tool's reply under a `## N tool` heading, a write step gets one line, and the "Next: "
+//! hints are set aside ([`hints::set_aside`]), with at most one given at the end.
 
 use rusqlite::Connection;
 use schemars::JsonSchema;
@@ -14,7 +18,8 @@ use super::args::{
     RecentArgs, ReleaseArgs, SearchArgs, SetStatusArgs, UpdateArgs,
 };
 use crate::format::today_in;
-use crate::model::NodeId;
+use crate::hints;
+use crate::model::{IdArg, NodeId, id_ranges};
 use crate::store::{self, ToolResult};
 
 /// The most steps one batch runs. All of them hold the one SQLite lock in turn.
@@ -37,6 +42,9 @@ const TOOLS: [&str; 14] = [
     "answer",
     "guide",
 ];
+
+/// The tools whose reply a batch keeps whole; every other step answers in one line.
+const READS: [&str; 5] = ["next", "search", "recent", "get", "guide"];
 
 /// The arguments that name one node, where a step may write "$N" (SPOKE-859).
 const ID_FIELDS: [&str; 5] = ["id", "parent", "before", "after", "scope"];
@@ -156,36 +164,65 @@ impl Call {
 
     /// Runs the call. `tz` decides what "today" is.
     pub fn run(self, conn: &mut Connection, tz: chrono_tz::Tz) -> ToolResult {
-        self.run_noting_created(conn, tz).map(|(reply, _)| reply)
+        self.report(conn, tz).map(|report| report.reply)
     }
 
-    /// Runs the call, also returning the node it created, if it is an `add`: the top node
-    /// (see [`store::add_returning_top`]). A later batch step's "$N" names that node.
-    fn run_noting_created(
-        self,
-        conn: &mut Connection,
-        tz: chrono_tz::Tz,
-    ) -> Result<(String, Option<NodeId>), String> {
-        if let Call::Add(args) = self {
-            return store::add_returning_top(conn, args).map(|(reply, top)| (reply, Some(top)));
-        }
+    /// Runs the call, also saying what a batch needs to know beyond the reply.
+    fn report(self, conn: &mut Connection, tz: chrono_tz::Tz) -> Result<Report, String> {
         let reply = match self {
+            Call::Add(args) => {
+                return store::add_reporting(conn, args).map(|added| Report {
+                    reply: added.reply,
+                    created: added.ids,
+                    warnings: added.likely,
+                    refused: Vec::new(),
+                });
+            }
+            Call::SetStatus(args) => {
+                return store::set_status_reporting(conn, args, today_in(tz)).map(
+                    |(reply, refused)| Report {
+                        refused,
+                        ..Report::of(reply)
+                    },
+                );
+            }
             Call::Guide(_) => Ok(crate::guide::GUIDE.to_string()),
             Call::Next(args) => store::next(conn, args, today_in(tz)),
             Call::Search(args) => store::search(conn, args, today_in(tz), tz),
             Call::Recent(args) => store::recent(conn, args, tz),
             Call::Focus(args) => store::focus(conn, args),
             Call::Get(args) => store::get(conn, args, tz),
-            Call::Add(args) => store::add(conn, args),
             Call::Update(args) => store::update(conn, args),
-            Call::SetStatus(args) => store::set_status(conn, args, today_in(tz)),
             Call::Move(args) => store::move_node(conn, args),
             Call::Claim(args) => store::claim(conn, args, tz),
             Call::Release(args) => store::release(conn, args, tz),
             Call::Ask(args) => store::ask(conn, args, tz),
             Call::Answer(args) => store::answer(conn, args, tz),
         }?;
-        Ok((reply, None))
+        Ok(Report::of(reply))
+    }
+}
+
+/// What a call that worked did.
+struct Report {
+    /// The tool's reply on its own.
+    reply: String,
+    /// The nodes an `add` created, top node first.
+    created: Vec<NodeId>,
+    /// An `add`'s possible duplicates: a batch keeps them on the step's line.
+    warnings: Vec<String>,
+    /// The ids a `set_status` refused while changing others, each with why.
+    refused: Vec<String>,
+}
+
+impl Report {
+    fn of(reply: String) -> Report {
+        Report {
+            reply,
+            created: Vec::new(),
+            warnings: Vec::new(),
+            refused: Vec::new(),
+        }
     }
 }
 
@@ -200,7 +237,7 @@ enum Outcome {
 }
 
 /// Runs every step in order, each on its own; a failing step does not stop the rest.
-/// The reply has one section per step, headed with its number and tool.
+/// The reply has an entry per step, in order, then at most one hint.
 pub fn run(conn: &mut Connection, args: BatchArgs, tz: chrono_tz::Tz) -> ToolResult {
     if args.steps.is_empty() {
         return Err("A batch needs at least one step: steps: [{\"tool\": \"get\", \"args\": {\"id\": \"SPOKE-1\"}}].".to_string());
@@ -214,35 +251,185 @@ pub fn run(conn: &mut Connection, args: BatchArgs, tz: chrono_tz::Tz) -> ToolRes
     let agent = args.agent.as_deref();
     let total = args.steps.len();
     let mut done: Vec<Outcome> = Vec::with_capacity(total);
-    let mut sections = Vec::with_capacity(total);
+    let mut reply = String::new();
+    let mut after_section = false;
+    let mut hints = Hints::default();
     for (i, step) in args.steps.into_iter().enumerate() {
-        let n = i + 1;
-        let (tool, ran) = run_step(conn, step, agent, &done, total, tz);
-        let (section, outcome) = match ran {
-            Ran::Ok(text, created) => (
-                format!("## {n} {tool}\n{text}"),
-                created.map_or_else(|| Outcome::Ran(tool.clone()), Outcome::Created),
-            ),
-            Ran::Failed(e) => (format!("## {n} {tool}: failed\n{e}"), Outcome::Failed),
-            Ran::Skipped(why) => (format!("## {n} {tool}: skipped\n{why}"), Outcome::Skipped),
-        };
-        sections.push(section);
-        done.push(outcome);
+        let (step, mut made) = hints::set_aside(|| run_step(conn, step, agent, &done, total, tz));
+        if let Ran::Ok(report) = &step.ran
+            && !step.is_read()
+        {
+            hints.overtake(&[&step.ids[..], &step.parent[..], &report.created[..]].concat());
+        }
+        if let Some(line) = made.pop() {
+            let created = match &step.ran {
+                Ran::Ok(report) => &report.created[..],
+                _ => &[],
+            };
+            hints.keep(line, [&step.ids[..], created].concat());
+        }
+        let entry = step.entry(i + 1);
+        // Write lines run together; a section is set off by a blank line.
+        if !reply.is_empty() {
+            let section = step.is_read();
+            reply.push_str(if section || after_section {
+                "\n\n"
+            } else {
+                "\n"
+            });
+        }
+        after_section = step.is_read();
+        reply.push_str(&entry);
+        done.push(step.outcome());
     }
-    Ok(sections.join("\n\n"))
+    if let Some(line) = hints.last() {
+        reply.push_str(if after_section { "\n\n" } else { "\n" });
+        reply.push_str(&line);
+    }
+    Ok(reply)
+}
+
+/// The hints a batch could still end with. A hint is about the state at its step, so a
+/// later write on a node it concerns overtakes it (a "claim it" after the claim).
+#[derive(Default)]
+struct Hints(Vec<(String, Vec<NodeId>)>);
+
+impl Hints {
+    /// Holds `line`, which concerns its step's nodes and the ones it names.
+    fn keep(&mut self, line: String, mut about: Vec<NodeId>) {
+        about.extend(
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter(|word| word.starts_with("SPOKE-"))
+                .filter_map(|word| word.parse::<NodeId>().ok()),
+        );
+        self.0.push((line, about));
+    }
+
+    /// Drops what a write on `written` overtakes. A hint about no node in particular
+    /// ("claim the one you pick") is overtaken by any write.
+    fn overtake(&mut self, written: &[NodeId]) {
+        self.0
+            .retain(|(_, about)| !about.is_empty() && !about.iter().any(|id| written.contains(id)));
+    }
+
+    /// The latest hint left standing.
+    fn last(mut self) -> Option<String> {
+        self.0.pop().map(|(line, _)| line)
+    }
+}
+
+/// One step after it was tried.
+struct Tried {
+    /// The tool it named, or "step" if it was not a step at all.
+    tool: String,
+    /// The nodes its `id` or `ids` argument names, as far as they could be read.
+    ids: Vec<NodeId>,
+    /// Those arguments as the reply's line shows them: an unresolved "$N" stays.
+    named: Vec<String>,
+    /// The node its `parent` argument names.
+    parent: Vec<NodeId>,
+    ran: Ran,
 }
 
 /// What became of one step.
 enum Ran {
-    /// Its reply, and the node it created if any.
-    Ok(String, Option<NodeId>),
+    Ok(Report),
     Failed(String),
     /// Not run: a "$N" in it named no node; the reason.
     Skipped(String),
 }
 
-/// Runs one step. Returns the tool name to head its section with, and its outcome.
-/// `done` holds the outcomes of the steps before it, `total` counts every step.
+impl Tried {
+    /// A step that failed before its arguments could be read.
+    fn unread(tool: &str, why: String) -> Tried {
+        Tried {
+            tool: tool.to_string(),
+            ids: Vec::new(),
+            named: Vec::new(),
+            parent: Vec::new(),
+            ran: Ran::Failed(why),
+        }
+    }
+
+    fn new(tool: String, args: &Map<String, Value>, ran: Ran) -> Tried {
+        let id = args.get("id").into_iter();
+        let ids = args.get("ids").and_then(Value::as_array);
+        let mut tried = Tried {
+            tool,
+            ids: Vec::new(),
+            named: Vec::new(),
+            parent: args.get("parent").and_then(node_id).into_iter().collect(),
+            ran,
+        };
+        for value in id.chain(ids.into_iter().flatten()) {
+            if let Some(id) = node_id(value) {
+                tried.ids.push(id);
+                tried.named.push(id.to_string());
+            } else if let Some(text) = value.as_str().filter(|t| step_ref(t).is_some()) {
+                tried.named.push(text.to_string());
+            }
+        }
+        tried
+    }
+
+    fn is_read(&self) -> bool {
+        READS.contains(&self.tool.as_str())
+    }
+
+    /// Its part of the batch reply: a section for a read, one line for a write (more
+    /// only when the error it carries has several).
+    fn entry(&self, n: usize) -> String {
+        let tool = &self.tool;
+        if self.is_read() {
+            return match &self.ran {
+                Ran::Ok(report) => format!("## {n} {tool}\n{}", report.reply),
+                Ran::Failed(e) => format!("## {n} {tool}: failed\n{e}"),
+                Ran::Skipped(why) => format!("## {n} {tool}: skipped\n{why}"),
+            };
+        }
+        let mut named = self.named.join(", ");
+        let status = match &self.ran {
+            Ran::Ok(report) => {
+                if !report.created.is_empty() {
+                    named = id_ranges(&report.created);
+                }
+                let mut status = if report.refused.is_empty() {
+                    "ok".to_string()
+                } else {
+                    format!("ok except: {}", report.refused.join("\n"))
+                };
+                if !report.warnings.is_empty() {
+                    status.push_str(". ");
+                    status.push_str(&report.warnings.join(" "));
+                }
+                status
+            }
+            Ran::Failed(e) => format!("failed: {e}"),
+            Ran::Skipped(why) => format!("skipped: {why}"),
+        };
+        let space = if named.is_empty() { "" } else { " " };
+        format!("{n} {tool}{space}{named}: {status}")
+    }
+
+    fn outcome(self) -> Outcome {
+        match self.ran {
+            Ran::Ok(report) => match report.created.first() {
+                Some(&top) => Outcome::Created(top),
+                None => Outcome::Ran(self.tool),
+            },
+            Ran::Failed(_) => Outcome::Failed,
+            Ran::Skipped(_) => Outcome::Skipped,
+        }
+    }
+}
+
+/// The node an id argument names, if it names one.
+fn node_id(value: &Value) -> Option<NodeId> {
+    IdArg::deserialize(value).ok()?.parse().ok()
+}
+
+/// Runs one step. `done` holds the outcomes of the steps before it, `total` counts every
+/// step.
 fn run_step(
     conn: &mut Connection,
     step: Value,
@@ -250,33 +437,33 @@ fn run_step(
     done: &[Outcome],
     total: usize,
     tz: chrono_tz::Tz,
-) -> (String, Ran) {
+) -> Tried {
     let step: Step = match serde_json::from_value(step) {
         Ok(s) => s,
         Err(e) => {
-            return (
-                "step".to_string(),
-                Ran::Failed(format!(
+            return Tried::unread(
+                "step",
+                format!(
                     "A step is {{\"tool\": ..., \"args\": {{...}}}} with the tool's own arguments under args: {e}. Nothing was run for this step."
-                )),
+                ),
             );
         }
     };
     let mut args = match step_args(&step.tool, step.args, agent) {
         Ok(args) => args,
-        Err(e) => return (step.tool, Ran::Failed(e)),
+        Err(e) => return Tried::unread(&step.tool, e),
     };
     // Resolved just before the step runs, so it sees every earlier step's outcome.
     if let Err(why) = resolve_refs(&mut args, done, total) {
-        return (step.tool, Ran::Skipped(why));
+        return Tried::new(step.tool, &args, Ran::Skipped(why));
     }
-    let ran = match Call::parse(&step.tool, Value::Object(args))
-        .and_then(|call| call.run_noting_created(conn, tz))
+    let ran = match Call::parse(&step.tool, Value::Object(args.clone()))
+        .and_then(|call| call.report(conn, tz))
     {
-        Ok((reply, created)) => Ran::Ok(reply, created),
+        Ok(report) => Ran::Ok(report),
         Err(e) => Ran::Failed(e),
     };
-    (step.tool, ran)
+    Tried::new(step.tool, &args, ran)
 }
 
 /// Replaces each "$N" in the step's node-id arguments with the node step N created.
@@ -422,24 +609,20 @@ mod tests {
         )
         .unwrap();
 
-        let sections: Vec<&str> = out.split("\n\n## ").collect();
-        assert_eq!(sections.len(), 4, "{out}");
-        assert!(
-            sections[0].starts_with("## 1 get\nSPOKE-1 area  To do"),
-            "{out}"
-        );
-        assert!(sections[1].starts_with("2 update\n"), "{out}");
         // The refusal is the one set_status gives on its own.
         let alone = Call::parse("set_status", json!({"ids": ["SPOKE-2"], "status": "done"}))
             .unwrap()
             .run(&mut conn, chrono_tz::UTC)
             .unwrap_err();
+        let s = entries(&out);
+        assert!(s[0].starts_with("## 1 get\nSPOKE-1 area  To do"), "{out}");
+        assert_eq!(s[1], "2 update SPOKE-4: ok", "{out}");
         assert_eq!(
-            sections[2],
-            format!("3 set_status: failed\n{alone}"),
+            s[2],
+            format!("3 set_status SPOKE-2: failed: {alone}"),
             "{out}"
         );
-        assert!(sections[3].starts_with("4 update\n"), "{out}");
+        assert!(s[3].starts_with("4 update SPOKE-4: ok\nNext: "), "{out}");
 
         let body = notes(&mut conn, "SPOKE-4");
         let first = body.find("from a batch").expect(&body);
@@ -448,21 +631,238 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `reply` as the tool gives it with hints off: what a batch section holds.
+    fn alone(conn: &mut Connection, tool: &str, args: Value) -> String {
+        hints::with_enabled(false, || call(conn, tool, args))
+    }
+
     #[test]
-    fn a_step_reply_is_what_the_tool_gives_alone() {
+    fn read_steps_give_what_each_gives_alone_without_its_hint() {
         let (mut conn, dir) = temp_db("batch-same-reply");
         call(
             &mut conn,
             "add",
-            json!({"title": "A", "aliases": ["x", "y"]}),
+            json!({"title": "Water the ferns", "notes": "Next: ask Sam which ones"}),
         );
-        let alone = call(&mut conn, "get", json!({"id": "SPOKE-2", "history": true}));
+        let search = json!({"query": "ferns"});
+        let get = json!({"id": "SPOKE-2", "notes": true});
+        // The get alone ends with a hint, so there is one to take off.
+        let hinted = call(&mut conn, "get", get.clone());
+        let hint = hinted.lines().last().unwrap().to_string();
+        assert!(hint.starts_with(hints::PREFIX), "{hinted}");
+        let found = alone(&mut conn, "search", search.clone());
+        let got = alone(&mut conn, "get", get.clone());
+        // A line the user wrote that looks like a hint is not one, and stays.
+        assert!(got.contains("Next: ask Sam which ones"), "{got}");
+
         let out = batch(
             &mut conn,
-            json!({"steps": [{"tool": "get", "args": {"id": "SPOKE-2", "history": true}}]}),
+            json!({"steps": [
+                {"tool": "search", "args": search},
+                {"tool": "get", "args": get},
+            ]}),
         )
         .unwrap();
-        assert_eq!(out, format!("## 1 get\n{alone}"));
+        assert_eq!(
+            out,
+            format!("## 1 search\n{found}\n\n## 2 get\n{got}\n\n{hint}")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn five_note_appends_answer_in_five_lines_and_one_hint() {
+        let (mut conn, dir) = temp_db("batch-five");
+        let steps: Vec<Value> = (2..7)
+            .map(|id| {
+                call(&mut conn, "add", json!({"title": format!("Task {id}")}));
+                json!({"tool": "update", "args": {"id": id, "notes_append": "progress"}})
+            })
+            .collect();
+        let out = batch(&mut conn, json!({"agent": "red", "steps": steps})).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "1 update SPOKE-2: ok\n2 update SPOKE-3: ok\n3 update SPOKE-4: ok\n\
+                 4 update SPOKE-5: ok\n5 update SPOKE-6: ok\n{}{}",
+                hints::PREFIX,
+                hints::CLAIM_ON_NOTES
+            )
+        );
+        let off = hints::with_enabled(false, || batch(&mut conn, json!({"steps": steps}))).unwrap();
+        assert!(!off.contains(hints::PREFIX), "{off}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_write_tool_answers_ok_in_one_line() {
+        let (mut conn, dir) = temp_db("batch-writes");
+        call(&mut conn, "add", json!({"title": "Scratch"}));
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "add", "args": {"parent": 2, "title": "Plan", "children": [
+                    {"title": "One"}, {"title": "Two"}, {"title": "Three"},
+                ]}},
+                {"tool": "update", "args": {"id": "$1", "title": "The plan"}},
+                {"tool": "claim", "args": {"id": 4}},
+                {"tool": "release", "args": {"id": 4}},
+                {"tool": "ask", "args": {"id": 4, "question": "Which?"}},
+                {"tool": "answer", "args": {"id": 4, "text": "That one"}},
+                {"tool": "move", "args": {"id": 6, "before": 5}},
+                {"tool": "focus", "args": {"id": "spoke-3"}},
+                {"tool": "set_status", "args": {"ids": [5, 6], "status": "done"}},
+            ]}),
+        )
+        .unwrap();
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| !l.starts_with(hints::PREFIX))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "1 add SPOKE-3..SPOKE-6: ok",
+                "2 update SPOKE-3: ok",
+                "3 claim SPOKE-4: ok",
+                "4 release SPOKE-4: ok",
+                "5 ask SPOKE-4: ok",
+                "6 answer SPOKE-4: ok",
+                "7 move SPOKE-6: ok",
+                "8 focus SPOKE-3: ok",
+                "9 set_status SPOKE-5, SPOKE-6: ok",
+            ],
+            "{out}"
+        );
+        assert!(out.lines().count() <= lines.len() + 1, "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_set_status_that_refuses_some_ids_says_which() {
+        let (mut conn, dir) = temp_db("batch-partly");
+        call(&mut conn, "add", json!({"title": "Parent"}));
+        call(&mut conn, "add", json!({"parent": 2, "title": "Child"}));
+        call(&mut conn, "add", json!({"title": "Free"}));
+        let refusal = Call::parse("set_status", json!({"ids": [2], "status": "done"}))
+            .unwrap()
+            .run(&mut conn, chrono_tz::UTC)
+            .unwrap_err();
+        let out = batch(
+            &mut conn,
+            json!({"steps": [{"tool": "set_status", "args": {"ids": [2, 4], "status": "done"}}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            format!("1 set_status SPOKE-2, SPOKE-4: ok except: {refusal}")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_add_keeps_its_possible_duplicates_on_its_line() {
+        let (mut conn, dir) = temp_db("batch-dupes");
+        call(&mut conn, "add", json!({"title": "Garage"}));
+        call(&mut conn, "add", json!({"title": "Fix the door"}));
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "add", "args": {"parent": 2, "title": "Fix the door", "aliases": ["a", "b"]}},
+            ]}),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with("1 add SPOKE-4: ok. Possible duplicates of SPOKE-4: SPOKE-3 "),
+            "{out}"
+        );
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_end_hint_is_never_one_a_later_step_overtook() {
+        let (mut conn, dir) = temp_db("batch-hints");
+        call(&mut conn, "add", json!({"title": "One"}));
+        call(&mut conn, "add", json!({"title": "Two"}));
+        // "Claim it" after the claim would be wrong.
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "update", "args": {"id": 2, "notes_append": "x"}},
+                {"tool": "claim", "args": {"id": 2}},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(out, "1 update SPOKE-2: ok\n2 claim SPOKE-2: ok");
+        // One about another node still stands after it.
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "update", "args": {"id": 3, "notes_append": "x"}},
+                {"tool": "release", "args": {"id": 2, "note": "done for now"}},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "1 update SPOKE-3: ok\n2 release SPOKE-2: ok\n{}{}",
+                hints::PREFIX,
+                hints::CLAIM_ON_NOTES
+            )
+        );
+        // Of several, only the latest is given.
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "update", "args": {"id": 3, "notes_append": "x"}},
+                {"tool": "ask", "args": {"id": 2, "question": "Which?"}},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "1 update SPOKE-3: ok\n2 ask SPOKE-2: ok\n\
+             Next: When the user replies, record it with answer on SPOKE-2."
+        );
+        // The queue's footer names no node, so any write overtakes it.
+        let out = batch(
+            &mut conn,
+            json!({"agent": "red", "steps": [
+                {"tool": "next"},
+                {"tool": "claim", "args": {"id": 3}},
+            ]}),
+        )
+        .unwrap();
+        assert!(!out.contains(hints::PREFIX), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_claim_keeps_its_error_and_its_hint_moves_to_the_end() {
+        let (mut conn, dir) = temp_db("batch-claim-refused");
+        call(&mut conn, "add", json!({"title": "Held"}));
+        call(&mut conn, "claim", json!({"id": 2, "agent": "blue"}));
+        let claim = json!({"id": 2, "agent": "red"});
+        let refused = Call::parse("claim", claim.clone())
+            .unwrap()
+            .run(&mut conn, chrono_tz::UTC)
+            .unwrap_err();
+        let (error, hint) = refused.split_once('\n').expect(&refused);
+        let out = batch(
+            &mut conn,
+            json!({"steps": [
+                {"tool": "claim", "args": claim},
+                {"tool": "get", "args": {"id": 1}},
+            ]}),
+        )
+        .unwrap();
+        assert!(
+            out.starts_with(&format!("1 claim SPOKE-2: failed: {error}\n\n## 2 get\n")),
+            "{out}"
+        );
+        assert!(out.ends_with(&format!("\n\n{hint}")), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -484,30 +884,30 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let sections: Vec<&str> = out.split("\n\n## ").collect();
-        assert_eq!(sections.len(), 8, "{out}");
+        let s = entries(&out);
+        assert_eq!(s.len(), 8, "{out}");
         assert!(
-            sections[0].starts_with("## 1 batch: failed\nbatch cannot run inside batch"),
+            s[0].starts_with("1 batch: failed: batch cannot run inside batch"),
             "{out}"
         );
         assert!(
-            sections[1].starts_with("2 nope: failed\nUnknown tool \"nope\""),
+            s[1].starts_with("2 nope: failed: Unknown tool \"nope\""),
             "{out}"
         );
-        assert!(sections[1].contains("set_status"), "{out}");
-        assert!(sections[2].starts_with("3 step: failed\n"), "{out}");
-        assert!(sections[2].contains("unknown field `id`"), "{out}");
+        assert!(s[1].contains("set_status"), "{out}");
+        assert!(s[2].starts_with("3 step: failed: "), "{out}");
+        assert!(s[2].contains("unknown field `id`"), "{out}");
         assert!(
-            sections[3].starts_with("4 update: failed\nargs must be an object"),
+            s[3].starts_with("4 update: failed: args must be an object"),
             "{out}"
         );
-        assert!(sections[4].starts_with("5 update: failed\n"), "{out}");
+        assert!(s[4].starts_with("5 update SPOKE-2: failed: "), "{out}");
         assert!(
-            sections[5].starts_with("6 set_status: failed\nInvalid arguments for set_status"),
+            s[5].starts_with("6 set_status SPOKE-2: failed: Invalid arguments for set_status"),
             "{out}"
         );
-        assert!(sections[6].starts_with("7 step: failed\n"), "{out}");
-        assert!(sections[7].starts_with("8 update\n"), "{out}");
+        assert!(s[6].starts_with("7 step: failed: "), "{out}");
+        assert!(s[7].starts_with("8 update SPOKE-2: ok"), "{out}");
         assert!(notes(&mut conn, "SPOKE-2").contains("still ran"));
         // Nothing the failed steps named was changed.
         let node = call(&mut conn, "get", json!({"id": "SPOKE-2"}));
@@ -529,7 +929,7 @@ mod tests {
         );
 
         let out = batch(&mut conn, json!({"steps": vec![step; 50]})).unwrap();
-        assert!(out.contains("## 50 update\n"), "{out}");
+        assert!(out.contains("\n50 update SPOKE-2: ok"), "{out}");
 
         let err = batch(&mut conn, json!({"steps": []})).unwrap_err();
         assert!(err.contains("at least one step"), "{err}");
@@ -550,11 +950,13 @@ mod tests {
         )
         .unwrap();
         // claim needs an agent and got the batch's; get takes none and still runs.
-        assert!(out.contains("## 1 claim\nClaimed SPOKE-2"), "{out}");
-        assert!(out.contains("for red"), "{out}");
-        assert!(out.contains("## 2 get\n"), "{out}");
+        assert!(
+            out.starts_with("1 claim SPOKE-2: ok\n\n## 2 get\n"),
+            "{out}"
+        );
+        assert!(out.contains("claimed by red"), "{out}");
         // The step's own label wins: blue does not hold it, so release is refused.
-        assert!(out.contains("## 3 release: failed\n"), "{out}");
+        assert!(out.contains("\n\n3 release SPOKE-2: failed: "), "{out}");
         assert!(out.contains("red"), "{out}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -567,19 +969,29 @@ mod tests {
                 .unwrap_or_default();
             assert!(!err.starts_with("Unknown tool"), "{tool}: {err}");
         }
-        for tool in TAKES_AGENT {
-            assert!(TOOLS.contains(&tool), "{tool}");
+        for tool in TAKES_AGENT.iter().chain(&READS) {
+            assert!(TOOLS.contains(tool), "{tool}");
         }
         assert!(Call::parse("batch", json!({})).is_err());
     }
 
-    /// The sections of a batch reply, each without its leading "## ".
-    fn sections(out: &str) -> Vec<String> {
-        out.strip_prefix("## ")
-            .expect(out)
-            .split("\n\n## ")
-            .map(str::to_string)
-            .collect()
+    /// A batch reply split where each step's entry starts: "N tool..." or "## N tool".
+    /// A hint at the end stays with the last entry.
+    fn entries(out: &str) -> Vec<String> {
+        let mut entries: Vec<String> = Vec::new();
+        for line in out.lines() {
+            let next = entries.len() + 1;
+            let starts =
+                line.starts_with(&format!("{next} ")) || line.starts_with(&format!("## {next} "));
+            match entries.last_mut() {
+                Some(entry) if !starts => {
+                    entry.push('\n');
+                    entry.push_str(line);
+                }
+                _ => entries.push(line.to_string()),
+            }
+        }
+        entries.iter().map(|e| e.trim_end().to_string()).collect()
     }
 
     /// The node count, so a test can tell that nothing was created.
@@ -602,11 +1014,11 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let s = sections(&out);
-        assert!(s[0].starts_with("1 add\nAdded SPOKE-3 "), "{out}");
-        assert!(s[1].starts_with("2 claim\nClaimed SPOKE-3 "), "{out}");
-        assert!(s[2].starts_with("3 update\n"), "{out}");
-        assert!(s[3].starts_with("4 set_status\n"), "{out}");
+        let s = entries(&out);
+        assert!(s[0].starts_with("1 add SPOKE-3: ok"), "{out}");
+        assert_eq!(s[1], "2 claim SPOKE-3: ok", "{out}");
+        assert_eq!(s[2], "3 update SPOKE-3: ok", "{out}");
+        assert!(s[3].starts_with("4 set_status SPOKE-3: ok"), "{out}");
         let node = notes(&mut conn, "SPOKE-3");
         assert!(node.starts_with("SPOKE-3 task dropped"), "{node}");
         assert!(node.contains("batch ref test"), "{node}");
@@ -639,18 +1051,22 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let s = sections(&out);
+        let s = entries(&out);
         assert_eq!(s.len(), 6, "{out}");
-        assert!(s[0].starts_with("1 add: failed\n"), "{out}");
-        for (i, tool) in [(1, "claim"), (2, "update"), (3, "add"), (4, "set_status")] {
-            let head = format!("{} {tool}: skipped\n", i + 1);
-            assert!(s[i].starts_with(&head), "{out}");
+        assert!(s[0].starts_with("1 add: failed: "), "{out}");
+        for (i, head) in [
+            (1, "2 claim $1: skipped: "),
+            (2, "3 update SPOKE-4: skipped: "),
+            (3, "4 add: skipped: "),
+            (4, "5 set_status SPOKE-4, $1: skipped: "),
+        ] {
+            assert!(s[i].starts_with(head), "{out}");
             assert!(s[i].contains("\"$1\" names step 1, which failed"), "{out}");
             assert!(s[i].contains("nothing was changed"), "{out}");
         }
         // A step naming a skipped step is skipped too.
         assert!(
-            s[5].starts_with("6 get: skipped\nid \"$4\" names step 4, which was skipped"),
+            s[5].starts_with("## 6 get: skipped\nid \"$4\" names step 4, which was skipped"),
             "{out}"
         );
         assert_eq!(nodes(&conn), count, "nothing was created");
@@ -676,15 +1092,17 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let s = sections(&out);
+        let s = entries(&out);
         assert!(
-            s[1].starts_with("2 update: skipped\nid \"$3\" is a forward reference to a later step"),
+            s[1].starts_with(
+                "2 update $3: skipped: id \"$3\" is a forward reference to a later step"
+            ),
             "{out}"
         );
-        assert!(s[2].starts_with("3 add\nAdded SPOKE-4 "), "{out}");
+        assert!(s[2].starts_with("3 add SPOKE-4: ok"), "{out}");
         assert!(
             s[3].starts_with(
-                "4 update: skipped\nid \"$4\" is a forward reference to this step itself"
+                "4 update $4: skipped: id \"$4\" is a forward reference to this step itself"
             ),
             "{out}"
         );
@@ -714,7 +1132,7 @@ mod tests {
             ]}),
         )
         .unwrap();
-        assert!(out.contains("Added SPOKE-3 task  Plan"), "{out}");
+        assert!(out.starts_with("1 add SPOKE-3..SPOKE-6: ok"), "{out}");
         let plan = notes(&mut conn, "SPOKE-3");
         assert!(plan.contains("on the plan"), "{plan}");
         for child in ["SPOKE-4", "SPOKE-5", "SPOKE-6"] {
@@ -738,7 +1156,7 @@ mod tests {
             ]}),
         )
         .unwrap();
-        assert!(out.contains("SPOKE-3 task  First"), "{out}");
+        assert!(out.starts_with("1 add SPOKE-3, SPOKE-4: ok"), "{out}");
         assert!(notes(&mut conn, "SPOKE-3").contains("on the first"));
         assert!(!notes(&mut conn, "SPOKE-4").contains("NOTES"));
         assert!(!notes(&mut conn, "SPOKE-2").contains("NOTES"));
@@ -768,21 +1186,24 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let s = sections(&out);
+        let s = entries(&out);
         assert!(
             s.iter()
                 .all(|x| !x.contains(": skipped") && !x.contains(": failed")),
             "{out}"
         );
         // parent, before and after named the anchor, SPOKE-4.
-        assert!(
-            s[1].contains("Added SPOKE-5 task  $1 literal  (under SPOKE-4 Anchor)"),
-            "{out}"
-        );
-        assert!(s[2].contains("before SPOKE-4 Anchor"), "{out}");
-        assert!(s[3].contains("after SPOKE-4 Anchor"), "{out}");
-        assert!(s[4].contains("SPOKE-7"), "{out}");
+        assert!(s[1].starts_with("2 add SPOKE-5: ok"), "{out}");
+        assert!(s[4].starts_with("5 move SPOKE-7: ok"), "{out}");
         assert!(s[7].contains("SPOKE-5"), "{out}");
+        let anchor = call(&mut conn, "get", json!({"id": "SPOKE-4"}));
+        assert!(anchor.contains("SPOKE-5"), "{anchor}");
+        let scratch = call(&mut conn, "get", json!({"id": "SPOKE-2"}));
+        let order: Vec<usize> = ["Before anchor", "Anchor ("]
+            .iter()
+            .map(|title| scratch.find(title).unwrap_or(usize::MAX))
+            .collect();
+        assert!(order[0] < order[1], "{scratch}");
         let child = notes(&mut conn, "SPOKE-5");
         assert!(child.starts_with("SPOKE-5 task done"), "{child}");
         assert!(child.contains("$1 literal"), "{child}");
@@ -806,10 +1227,10 @@ mod tests {
             ]}),
         )
         .unwrap();
-        let s = sections(&out);
+        let s = entries(&out);
         assert!(
             s[1].starts_with(
-                "2 update: skipped\nid \"$1\" names step 1, a get, which created no node"
+                "2 update $1: skipped: id \"$1\" names step 1, a get, which created no node"
             ),
             "{out}"
         );

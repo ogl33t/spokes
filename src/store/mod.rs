@@ -17,7 +17,7 @@ mod status;
 mod update;
 pub mod view;
 
-pub use add::{add, add_returning_top};
+pub use add::{add, add_reporting};
 pub use claims::{answer, ask, claim, release};
 pub use focus::focus;
 pub use get::get;
@@ -25,7 +25,7 @@ pub use moves::move_node;
 pub use next::next;
 pub use recent::recent;
 pub use search::search;
-pub use status::set_status;
+pub use status::{set_status, set_status_reporting};
 pub use update::update;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};

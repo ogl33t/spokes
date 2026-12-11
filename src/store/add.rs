@@ -40,14 +40,24 @@ struct Clean {
     children: Vec<Clean>,
 }
 
-pub fn add(conn: &mut Connection, args: AddArgs) -> ToolResult {
-    add_returning_top(conn, args).map(|(reply, _)| reply)
+/// What an `add` did, for `batch`, which replies with less than the whole reply.
+pub struct Added {
+    /// The reply `add` gives on its own.
+    pub reply: String,
+    /// Every node created, in insert order. The first is the top node: the add's own,
+    /// or without a title (children straight under an existing parent) the first of
+    /// those children.
+    pub ids: Vec<NodeId>,
+    /// The "Possible duplicates of ..." lines in `reply`.
+    pub likely: Vec<String>,
 }
 
-/// [`add`], also returning the top node it created: the add's own node, or without a
-/// title (children straight under an existing parent) the first of those children.
-/// A batch step's "$N" resolves to it (SPOKE-859).
-pub fn add_returning_top(conn: &mut Connection, args: AddArgs) -> Result<(String, NodeId), String> {
+pub fn add(conn: &mut Connection, args: AddArgs) -> ToolResult {
+    add_reporting(conn, args).map(|added| added.reply)
+}
+
+/// [`add`], also saying which nodes it created and what it warned about.
+pub fn add_reporting(conn: &mut Connection, args: AddArgs) -> Result<Added, String> {
     let parent_arg = args.parent.as_ref().map(|p| p.parse()).transpose()?;
     let before = args.before.as_ref().map(|p| p.parse()).transpose()?;
     let after = args.after.as_ref().map(|p| p.parse()).transpose()?;
@@ -280,15 +290,19 @@ pub fn add_returning_top(conn: &mut Connection, args: AddArgs) -> Result<(String
         }
         line
     };
-    for l in likely {
+    for l in &likely {
         line.push('\n');
-        line.push_str(&l);
+        line.push_str(l);
     }
     if let Some(hint) = hint {
         line.push('\n');
         line.push_str(&hint);
     }
-    Ok((line, top))
+    Ok(Added {
+        reply: line,
+        ids,
+        likely,
+    })
 }
 
 /// Whether the call adds children straight under an existing parent: no title, but

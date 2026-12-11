@@ -26,6 +26,16 @@ const LISTED_OPEN: usize = 10;
 const LISTED_TITLE: usize = 60;
 
 pub fn set_status(conn: &mut Connection, args: SetStatusArgs, today: NaiveDate) -> ToolResult {
+    set_status_reporting(conn, args, today).map(|(reply, _)| reply)
+}
+
+/// [`set_status`], also returning the refusals in its reply when it changed other ids in
+/// the same call. When every id is refused the call fails instead.
+pub fn set_status_reporting(
+    conn: &mut Connection,
+    args: SetStatusArgs,
+    today: NaiveDate,
+) -> Result<(String, Vec<String>), String> {
     if args.ids.is_empty() {
         return Err("ids is empty. Pass one or more ids, e.g. [\"SPOKE-12\"].".to_string());
     }
@@ -39,7 +49,7 @@ pub fn set_status(conn: &mut Connection, args: SetStatusArgs, today: NaiveDate) 
     let tx = conn.transaction().map_err(db_err)?;
     let mut lines = Vec::new();
     let mut changed = Vec::new();
-    let mut failures = 0;
+    let mut refused = Vec::new();
     // Deepest first when closing and shallowest first when reopening, so the rule is
     // judged against what the whole call leaves behind, whatever order the ids came in.
     let ids: Vec<Result<NodeId, String>> = args.ids.iter().map(|raw| raw.parse()).collect();
@@ -81,7 +91,7 @@ pub fn set_status(conn: &mut Connection, args: SetStatusArgs, today: NaiveDate) 
             }
             Outcome::Unchanged(line) | Outcome::Recurred(line) => lines.push(line),
             Outcome::Refused(line) => {
-                failures += 1;
+                refused.push(line.clone());
                 lines.push(line);
             }
         }
@@ -121,10 +131,10 @@ pub fn set_status(conn: &mut Connection, args: SetStatusArgs, today: NaiveDate) 
     tx.commit().map_err(db_err)?;
 
     let text = lines.join("\n");
-    if failures == args.ids.len() {
+    if refused.len() == args.ids.len() {
         Err(text)
     } else {
-        Ok(text)
+        Ok((text, refused))
     }
 }
 

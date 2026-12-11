@@ -806,20 +806,18 @@ async fn batch_over_http() {
             ]}),
         )
         .await;
-    let sections: Vec<&str> = out.split("\n\n## ").collect();
-    assert_eq!(sections.len(), 6, "{out}");
+    // A read keeps its section, a write answers in one line (SPOKE-860).
+    assert!(out.starts_with("## 1 get\nSPOKE-1 area  To do"), "{out}");
+    let writes = format!(
+        "\n\n2 update {target}: ok\n3 set_status {parent}: failed: {refusal}\n4 nope: failed: Unknown tool"
+    );
+    assert!(out.contains(&writes), "{out}");
     assert!(
-        sections[0].starts_with("## 1 get\nSPOKE-1 area  To do"),
+        out.contains("\n5 batch: failed: batch cannot run inside batch"),
         "{out}"
     );
-    assert!(sections[1].starts_with("2 update\n"), "{out}");
-    assert_eq!(sections[2], format!("3 set_status: failed\n{refusal}"));
-    assert!(
-        sections[3].starts_with("4 nope: failed\nUnknown tool"),
-        "{out}"
-    );
-    assert!(sections[4].starts_with("5 batch: failed\n"), "{out}");
-    assert!(sections[5].contains("batched line"), "{out}");
+    let last = &out[out.find("\n\n## 6 get\n").expect(&out)..];
+    assert!(last.contains("batched line"), "{out}");
     assert!(
         mcp.ok("get", json!({"id": target, "notes": true}))
             .await

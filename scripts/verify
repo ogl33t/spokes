@@ -12,9 +12,12 @@
 #   SPOKES_VERIFY_ISSUER=<url>        is set as well (Google sign-in: the OAuth metadata
 #                                     names that issuer, e.g. https://spokes.ogl33t.com, and
 #                                     /oauth/authorize sends a newly registered client to
-#                                     accounts.google.com; each run registers one client).
-#                                     Without it the OAuth checks run only if the listener
-#                                     serves the metadata, against the issuer it names.
+#                                     accounts.google.com). Each such run leaves one client
+#                                     in the server's auth.db, which holds 500 at most, so
+#                                     set it when checking a deploy of the sign-in, not on
+#                                     every smoke run. Without it only the read-only OAuth
+#                                     checks run (metadata, the 401's resource_metadata), and
+#                                     only if the listener serves the metadata.
 # The token is never printed.
 #
 # Needs curl, jq and python3. Exits non-zero at the first failed check.
@@ -101,9 +104,10 @@ check_public_accepts() {
 }
 
 # --- SPOKE-900: Spokes as its own OAuth server on the public listener, Google sign-in ---
-# check_oauth <public-base> <issuer, or "" to take the one the metadata names>
+# check_oauth <public-base> <issuer, or "" to take the one the metadata names> <register: yes|no>
+# The checks after the metadata register a client, which the server keeps: "no" skips them.
 check_oauth() {
-  local base=$1 issuer=$2 status meta got challenge client location verifier challenge_s256
+  local base=$1 issuer=$2 register=$3 status meta got challenge client location verifier challenge_s256
   meta=$base/.well-known/oauth-authorization-server
   status=$(curl -sS -o "$BODY" -w '%{http_code}' "$meta")
   if [ "$status" = 404 ] && [ -z "$issuer" ]; then
@@ -135,6 +139,10 @@ check_oauth() {
   [[ "$challenge" == *"resource_metadata=\"$issuer/.well-known/oauth-protected-resource/mcp\""* ]] ||
     fail "the 401 does not point at the resource metadata: '$challenge'"
   pass "public 401 names the metadata: $challenge"
+  if [ "$register" != yes ]; then
+    pass "registration and /oauth/authorize not checked (they leave a client behind): set SPOKES_VERIFY_ISSUER to check them"
+    return 0
+  fi
 
   status=$(curl -sS -o "$BODY" -w '%{http_code}' -H 'content-type: application/json' \
     --data '{"client_name":"scripts/verify","redirect_uris":["http://localhost:8976/callback"]}' \
@@ -211,7 +219,7 @@ if [ $# -ge 1 ]; then
     if [ -n "${SPOKES_MCP_TOKEN:-}" ]; then
       check_public_accepts "${SPOKES_VERIFY_PUBLIC_URL%/}" "$SPOKES_MCP_TOKEN"
     fi
-    check_oauth "${SPOKES_VERIFY_PUBLIC_URL%/}" "${SPOKES_VERIFY_ISSUER:-}"
+    check_oauth "${SPOKES_VERIFY_PUBLIC_URL%/}" "${SPOKES_VERIFY_ISSUER:-}" "${SPOKES_VERIFY_ISSUER:+yes}"
   elif [ -n "${SPOKES_VERIFY_ISSUER:-}" ]; then
     fail "SPOKES_VERIFY_ISSUER needs SPOKES_VERIFY_PUBLIC_URL (the OAuth routes are on the public listener)"
   fi
@@ -291,7 +299,7 @@ echo "verify against a local server: LAN 127.0.0.1:$LAN_PORT, public 127.0.0.1:$
 check_lan "http://127.0.0.1:$LAN_PORT" "$VERSION"
 check_public_refuses "http://127.0.0.1:$PUBLIC_PORT"
 check_public_accepts "http://127.0.0.1:$PUBLIC_PORT" "$TOKEN"
-check_oauth "http://127.0.0.1:$PUBLIC_PORT" "$ISSUER"
+check_oauth "http://127.0.0.1:$PUBLIC_PORT" "$ISSUER" yes
 check_lan_has_no_oauth "http://127.0.0.1:$LAN_PORT"
 # The static token still opens /mcp after the OAuth checks registered a client.
 check_public_accepts "http://127.0.0.1:$PUBLIC_PORT" "$TOKEN"

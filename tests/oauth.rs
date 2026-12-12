@@ -1115,6 +1115,24 @@ async fn registration_refuses_plain_http_redirects_and_bad_methods() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // A registration is JSON sent as JSON (RFC 7591): the same body as text is refused.
+    let response = f
+        .http
+        .post(f.url("/oauth/register"))
+        .header(CONTENT_TYPE, "text/plain")
+        .body(json!({ "redirect_uris": [CLIENT_REDIRECT] }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(body["error"], "invalid_client_metadata");
+    // So is a field of the wrong shape.
+    let (status, body) = f
+        .register_raw(&json!({ "redirect_uris": CLIENT_REDIRECT }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_client_metadata");
     // A registration is small: a body over 64 KiB is refused before it is parsed.
     let (status, body) = f
         .register_raw(&json!({

@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -44,7 +45,10 @@ pub fn router(server: Server) -> Router {
             "/.well-known/openid-configuration",
             get(authorization_server),
         )
-        .route("/oauth/register", post(register))
+        .route(
+            "/oauth/register",
+            post(register).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/google/callback", get(google_callback))
         .route("/oauth/token", post(token))
@@ -59,20 +63,28 @@ async fn authorization_server(State(server): State<Server>) -> Response {
     Json(server.authorization_server_metadata()).into_response()
 }
 
-async fn register(State(server): State<Server>, body: Bytes) -> Response {
-    if body.len() > MAX_BODY_BYTES {
-        return oauth_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_client_metadata",
-            "the registration is too large",
-        );
-    }
-    let Ok(request) = serde_json::from_slice::<RegistrationRequest>(&body) else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_client_metadata",
-            "the body is not a JSON client registration",
-        );
+/// The body is read by axum's `Json` extractor: `Content-Type: application/json`, as RFC
+/// 7591 §3.1 has it, and at most [`MAX_BODY_BYTES`] (the route's body limit).
+async fn register(
+    State(server): State<Server>,
+    request: Result<Json<RegistrationRequest>, JsonRejection>,
+) -> Response {
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return oauth_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_client_metadata",
+                "the registration is too large",
+            );
+        }
+        Err(_) => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_client_metadata",
+                "the body is not a JSON client registration sent as application/json",
+            );
+        }
     };
     match server.register(request).await {
         Ok(registered) => (StatusCode::CREATED, no_store(), Json(registered)).into_response(),

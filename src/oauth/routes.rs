@@ -21,6 +21,10 @@ use super::{
 
 type Server = Arc<AuthorizationServer>;
 
+/// The largest registration or token request body read: both are a few hundred bytes, and
+/// these routes answer anyone on the internet.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+
 /// The OAuth routes, served beside `/mcp` on the public listener.
 pub fn router(server: Server) -> Router {
     Router::new()
@@ -56,6 +60,13 @@ async fn authorization_server(State(server): State<Server>) -> Response {
 }
 
 async fn register(State(server): State<Server>, body: Bytes) -> Response {
+    if body.len() > MAX_BODY_BYTES {
+        return oauth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_client_metadata",
+            "the registration is too large",
+        );
+    }
     let Ok(request) = serde_json::from_slice::<RegistrationRequest>(&body) else {
         return oauth_error(
             StatusCode::BAD_REQUEST,
@@ -131,6 +142,13 @@ async fn google_callback(
 }
 
 async fn token(State(server): State<Server>, headers: HeaderMap, body: Bytes) -> Response {
+    if body.len() > MAX_BODY_BYTES {
+        return oauth_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            "the token request is too large",
+        );
+    }
     let basic = match headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

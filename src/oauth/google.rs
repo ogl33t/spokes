@@ -460,11 +460,16 @@ mod tests {
     #[test]
     fn authorization_url_asks_for_code_with_pkce() {
         let google = GoogleSignIn::new(CLIENT, "secret").unwrap();
+        let (state, nonce, challenge) = (
+            crate::oauth::random_secret().unwrap(),
+            crate::oauth::random_secret().unwrap(),
+            crate::oauth::random_secret().unwrap(),
+        );
         let url = google.authorization_url(
             "https://spokes.example/oauth/google/callback",
-            "st",
-            "no",
-            "ch",
+            &state,
+            &nonce,
+            &challenge,
         );
         assert!(
             url.as_str()
@@ -475,9 +480,9 @@ mod tests {
         assert_eq!(pairs["scope"], "openid email");
         assert_eq!(pairs["code_challenge_method"], "S256");
         assert_eq!(pairs["prompt"], "select_account");
-        assert_eq!(pairs["state"], "st");
-        assert_eq!(pairs["nonce"], "no");
-        assert_eq!(pairs["code_challenge"], "ch");
+        assert_eq!(pairs["state"], state);
+        assert_eq!(pairs["nonce"], nonce);
+        assert_eq!(pairs["code_challenge"], challenge);
         assert_eq!(pairs["client_id"], CLIENT);
         assert_eq!(
             pairs["redirect_uri"],

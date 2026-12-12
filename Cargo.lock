@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "spokes"
-version = "0.41.1"
+version = "0.41.2"
 dependencies = [
  "anyhow",
  "axum",

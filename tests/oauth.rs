@@ -936,17 +936,17 @@ async fn only_hashes_are_stored() {
     }
     let dump = String::from_utf8_lossy(&bytes);
     assert!(dump.contains(&hash_secret(&tokens.access)));
-    for raw in [
-        tokens.access.as_str(),
-        &tokens.refresh,
-        &code,
-        &secret,
-        &handle,
-        "ya29.",
-        GOOGLE_CLIENT_SECRET,
-        "xample.com",
+    for (what, raw) in [
+        ("the access token", tokens.access.as_str()),
+        ("the refresh token", &tokens.refresh),
+        ("the code", &code),
+        ("the client secret", &secret),
+        ("the sign-in handle", &handle),
+        ("Google's access token", "ya29."),
+        ("the Google client secret", GOOGLE_CLIENT_SECRET),
+        ("an email", "xample.com"),
     ] {
-        assert!(!dump.contains(raw), "{raw} is in the auth file");
+        assert!(!dump.contains(raw), "{what} is in the auth file");
     }
 }
 
@@ -1058,6 +1058,20 @@ async fn the_token_endpoint_refuses_what_it_does_not_know() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_request");
 
+    let padding = "x".repeat(70_000);
+    let (status, _, body) = f
+        .token_raw(
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &client.id),
+                ("refresh_token", &padding),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "invalid_request");
+
     let (status, _, body) = f
         .token_raw(
             &[
@@ -1101,6 +1115,15 @@ async fn registration_refuses_plain_http_redirects_and_bad_methods() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // A registration is small: a body over 64 KiB is refused before it is parsed.
+    let (status, body) = f
+        .register_raw(&json!({
+            "redirect_uris": [CLIENT_REDIRECT],
+            "client_name": "x".repeat(70_000)
+        }))
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"], "invalid_client_metadata");
     assert_eq!(f.count("oauth_clients"), 0);
 
     // Absent method defaults to a public client; loopback http is fine.
@@ -1653,8 +1676,12 @@ fn a_partial_oauth_setting_refuses_to_start_naming_what_is_missing() {
             "names {}: {out}",
             missing.0
         );
-        for secret in [GOOGLE_CLIENT_SECRET, STATIC_TOKEN, ALLOWED_EMAIL] {
-            assert!(!out.contains(secret), "{secret} was printed: {out}");
+        for (what, secret) in [
+            ("the Google client secret", GOOGLE_CLIENT_SECRET),
+            ("the static token", STATIC_TOKEN),
+            ("the allowed email", ALLOWED_EMAIL),
+        ] {
+            assert!(!out.contains(secret), "{what} was printed");
         }
     }
 
@@ -1675,7 +1702,10 @@ fn a_partial_oauth_setting_refuses_to_start_naming_what_is_missing() {
         out.contains("SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing"),
         "{out}"
     );
-    assert!(!out.contains(GOOGLE_CLIENT_SECRET), "{out}");
+    assert!(
+        !out.contains(GOOGLE_CLIENT_SECRET),
+        "the Google client secret was printed"
+    );
 
     // A public URL that is not an origin.
     let (ok, out) = run_binary(
@@ -1822,15 +1852,16 @@ async fn the_binary_serves_the_metadata_and_sends_authorize_to_google() {
     let out = std::fs::read_to_string(&log).unwrap()
         + &std::fs::read_to_string(dir.join("err.log")).unwrap();
     assert!(out.contains("Google sign-in is on"), "{out}");
-    for secret in [
-        GOOGLE_CLIENT_SECRET,
-        STATIC_TOKEN,
-        ALLOWED_EMAIL,
-        &ALLOWED_EMAIL.to_lowercase(),
-        handle.as_str(),
-        params["nonce"].as_str(),
+    let lowercase_email = ALLOWED_EMAIL.to_lowercase();
+    for (what, secret) in [
+        ("the Google client secret", GOOGLE_CLIENT_SECRET),
+        ("the static token", STATIC_TOKEN),
+        ("the allowed email", ALLOWED_EMAIL),
+        ("the allowed email", lowercase_email.as_str()),
+        ("the sign-in handle", handle.as_str()),
+        ("the Google nonce", params["nonce"].as_str()),
     ] {
-        assert!(!out.contains(secret), "{secret} reached the log: {out}");
+        assert!(!out.contains(secret), "{what} reached the log");
     }
     assert!(
         !out.to_ascii_lowercase().contains("authorization"),

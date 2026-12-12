@@ -56,12 +56,19 @@ async fn main() -> ExitCode {
 async fn run() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let public_listener = match &config.public {
+        Some(public) => Some(tokio::net::TcpListener::bind(public.bind).await?),
+        None => None,
+    };
     tracing::info!(
         bind = %config.bind,
         db = %config.db_path.display(),
         "spokes listening; MCP endpoint /mcp"
     );
-    spokes::serve(listener, &config, shutdown_signal()).await?;
+    if let Some(public) = &config.public {
+        tracing::info!(bind = %public.bind, "public listener: /mcp needs the bearer token");
+    }
+    spokes::serve(listener, public_listener, &config, shutdown_signal()).await?;
     tracing::info!("spokes stopped");
     Ok(())
 }

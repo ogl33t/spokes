@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Acceptance checks for Spokes, one per slice, against a running server.
+#
+#   scripts/verify                 build, start a throwaway server (temp database, both
+#                                  listeners, a generated token), check it, stop it
+#   scripts/verify <lan-url>       check a running server, e.g. http://kdev3:10050
+#
+# Against a running server, the public listener is checked too when
+#   SPOKES_VERIFY_PUBLIC_URL=<url>    is set (401 without a token), and
+#   SPOKES_MCP_TOKEN=<token>          is set as well (initialize + tools/list with it).
+# The token is never printed.
+#
+# Needs curl and jq. Exits non-zero at the first failed check.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+EXPECTED_TOOLS="add answer ask batch claim focus get guide move next recent release search set_status update"
+PROTOCOL=2025-11-25
+
+pass() { printf 'ok   %s\n' "$1"; }
+fail() {
+  printf 'FAIL %s\n' "$1" >&2
+  exit 1
+}
+
+# mcp <base-url> <method> [token] -> writes the body to $BODY, prints the HTTP status
+mcp() {
+  local base=$1 method=$2 token=${3:-} params='{}'
+  if [ "$method" = initialize ]; then
+    params='{"protocolVersion":"'$PROTOCOL'","capabilities":{},"clientInfo":{"name":"verify","version":"0"}}'
+  fi
+  local auth=()
+  [ -n "$token" ] && auth=(-H "authorization: Bearer $token")
+  curl -sS -o "$BODY" -D "$HEADERS" -w '%{http_code}' "${auth[@]+"${auth[@]}"}" \
+    -H 'content-type: application/json' \
+    -H 'accept: application/json, text/event-stream' \
+    -H "mcp-protocol-version: $PROTOCOL" \
+    --data '{"jsonrpc":"2.0","id":1,"method":"'"$method"'","params":'"$params"'}' \
+    "$base/mcp"
+}
+
+tools_of() { jq -r '[.result.tools[].name] | sort | join(" ")' "$BODY"; }
+
+check_tools() {
+  local where=$1 got missing=""
+  got=$(tools_of)
+  for t in $EXPECTED_TOOLS; do
+    case " $got " in *" $t "*) ;; *) missing="$missing $t" ;; esac
+  done
+  [ -z "$missing" ] || fail "$where tools/list lacks:$missing (got: $got)"
+  pass "$where tools/list: $got"
+}
+
+# --- SPOKE-899 (and the Factory smoke): /health, and /mcp open on the LAN listener ---
+check_lan() {
+  local base=$1 expect_version=$2 status body version
+  body=$(curl -fsS "$base/health") || fail "$base/health did not answer 200"
+  [ "$body" = ok ] || fail "$base/health said '$body'"
+  pass "LAN /health: $body"
+  status=$(mcp "$base" initialize)
+  [ "$status" = 200 ] || fail "LAN initialize without a token: HTTP $status $(cat "$BODY")"
+  version=$(jq -r .result.serverInfo.version "$BODY")
+  [ "$version" = "$expect_version" ] || fail "LAN serverInfo.version $version, expected $expect_version"
+  pass "LAN initialize without a token: HTTP 200, serverInfo.version $version"
+  status=$(mcp "$base" tools/list)
+  [ "$status" = 200 ] || fail "LAN tools/list without a token: HTTP $status"
+  check_tools "LAN"
+}
+
+# --- SPOKE-899: /mcp on the public listener needs the bearer token ---
+check_public_refuses() {
+  local base=$1 status challenge
+  status=$(mcp "$base" initialize)
+  [ "$status" = 401 ] || fail "public initialize without a token: HTTP $status, expected 401"
+  challenge=$(grep -i '^www-authenticate:' "$HEADERS" | tr -d '\r' || true)
+  [[ "$challenge" == *Bearer* ]] || fail "public 401 has no Bearer challenge: '$challenge'"
+  [ "$(jq -r .error "$BODY")" = invalid_token ] || fail "public 401 body: $(cat "$BODY")"
+  pass "public initialize without a token: HTTP 401, $challenge, $(cat "$BODY")"
+  status=$(mcp "$base" initialize "wrong-$RANDOM-token")
+  [ "$status" = 401 ] || fail "public initialize with a wrong token: HTTP $status, expected 401"
+  pass "public initialize with a wrong token: HTTP 401"
+  body=$(curl -fsS "$base/health") || fail "public /health did not answer 200"
+  pass "public /health without a token: $body"
+}
+
+check_public_accepts() {
+  local base=$1 token=$2 status
+  status=$(mcp "$base" initialize "$token")
+  [ "$status" = 200 ] || fail "public initialize with the token: HTTP $status $(cat "$BODY")"
+  pass "public initialize with the token: HTTP 200, serverInfo.version $(jq -r .result.serverInfo.version "$BODY")"
+  status=$(mcp "$base" tools/list "$token")
+  [ "$status" = 200 ] || fail "public tools/list with the token: HTTP $status"
+  check_tools "public"
+}
+
+TMP=$(mktemp -d)
+BODY=$TMP/body
+HEADERS=$TMP/headers
+SERVER_PID=""
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+if [ $# -ge 1 ]; then
+  LAN=${1%/}
+  echo "verify against $LAN (expecting version $VERSION)"
+  check_lan "$LAN" "$VERSION"
+  if [ -n "${SPOKES_VERIFY_PUBLIC_URL:-}" ]; then
+    check_public_refuses "${SPOKES_VERIFY_PUBLIC_URL%/}"
+    if [ -n "${SPOKES_MCP_TOKEN:-}" ]; then
+      check_public_accepts "${SPOKES_VERIFY_PUBLIC_URL%/}" "$SPOKES_MCP_TOKEN"
+    fi
+  fi
+  echo "verify: all checks passed"
+  exit 0
+fi
+
+# --- Local: a throwaway server with both listeners ---
+cargo build --quiet --locked
+BIN=target/debug/spokes
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+LAN_PORT=$(free_port)
+PUBLIC_PORT=$(free_port)
+TOKEN=$(openssl rand -hex 32)
+clean_env=(env -u SPOKES_BACKUP_DIR -u SPOKES_ALLOWED_HOSTS -u SPOKES_ALLOWED_ORIGINS -u SPOKES_PUBLIC_BIND -u SPOKES_MCP_TOKEN)
+
+# SPOKE-899: a partial setting refuses to start, naming what is missing.
+out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT "$BIN" 2>&1) && fail "started with SPOKES_PUBLIC_BIND alone"
+[[ "$out" == *"SPOKES_MCP_TOKEN is missing"* ]] || fail "partial setting said: $out"
+pass "SPOKES_PUBLIC_BIND alone: exits non-zero: ${out##*ERROR }"
+out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  SPOKES_MCP_TOKEN="$TOKEN" "$BIN" 2>&1) && fail "started with SPOKES_MCP_TOKEN alone"
+[[ "$out" == *"SPOKES_PUBLIC_BIND is missing"* ]] || fail "partial setting said: $out"
+[[ "$out" != *"$TOKEN"* ]] || fail "the token was printed"
+pass "SPOKES_MCP_TOKEN alone: exits non-zero: ${out##*ERROR }"
+
+"${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT SPOKES_MCP_TOKEN="$TOKEN" SPOKES_LOG=debug \
+  "$BIN" >"$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+  curl -fsS "http://127.0.0.1:$PUBLIC_PORT/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+echo "verify against a local server: LAN 127.0.0.1:$LAN_PORT, public 127.0.0.1:$PUBLIC_PORT"
+check_lan "http://127.0.0.1:$LAN_PORT" "$VERSION"
+check_public_refuses "http://127.0.0.1:$PUBLIC_PORT"
+check_public_accepts "http://127.0.0.1:$PUBLIC_PORT" "$TOKEN"
+if grep -qF "$TOKEN" "$TMP/server.log" || grep -qi authorization "$TMP/server.log"; then
+  fail "the token or the Authorization header reached the server log"
+fi
+pass "server log ($(wc -l <"$TMP/server.log" | tr -d ' ') lines at debug) never shows the token or Authorization"
+echo "verify: all checks passed"

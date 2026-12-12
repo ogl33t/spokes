@@ -26,6 +26,18 @@ pub struct Config {
     /// `SPOKES_HINTS`: `0` (or `false`, `off`, `no`) leaves the "Next: " hint lines out of
     /// every tool reply (text the user wrote is never touched), for benchmarks and scripts that parse replies. Default on.
     pub hints: bool,
+    /// The public listener (`SPOKES_PUBLIC_BIND` and `SPOKES_MCP_TOKEN`, both or neither),
+    /// where `/mcp` needs a bearer token; `None` serves the LAN listener only.
+    pub public: Option<PublicConfig>,
+}
+
+/// The second, internet-facing listener: the same app, with `/mcp` behind a token.
+#[derive(Debug, Clone)]
+pub struct PublicConfig {
+    /// `SPOKES_PUBLIC_BIND`: listen address, e.g. `0.0.0.0:8788`.
+    pub bind: SocketAddr,
+    /// `SPOKES_MCP_TOKEN`: the static bearer token `/mcp` accepts there.
+    pub token: crate::auth::McpToken,
 }
 
 /// The in-process backup timer (the one scheduled job in spokes).
@@ -108,6 +120,24 @@ impl Config {
                 _ => anyhow::bail!("SPOKES_HINTS '{v}' must be 1 or 0 (on or off)"),
             },
         };
+        let public = match (get("SPOKES_PUBLIC_BIND"), get("SPOKES_MCP_TOKEN")) {
+            (None, None) => None,
+            (Some(_), None) => anyhow::bail!(
+                "SPOKES_PUBLIC_BIND is set but SPOKES_MCP_TOKEN is missing: set both or neither"
+            ),
+            (None, Some(_)) => anyhow::bail!(
+                "SPOKES_MCP_TOKEN is set but SPOKES_PUBLIC_BIND is missing: set both or neither"
+            ),
+            (Some(public_bind), Some(token)) => {
+                let public_bind = public_bind.trim().parse().with_context(|| {
+                    format!("SPOKES_PUBLIC_BIND '{public_bind}' is not an ip:port address")
+                })?;
+                Some(PublicConfig {
+                    bind: public_bind,
+                    token: crate::auth::McpToken::new(token)?,
+                })
+            }
+        };
         Ok(Config {
             bind,
             db_path,
@@ -116,6 +146,7 @@ impl Config {
             tz,
             backup,
             hints,
+            public,
         })
     }
 }

@@ -42,10 +42,11 @@ async fn start_cfg(
         tz: chrono_tz::UTC,
         backup: None,
         hints: true,
+        public: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        spokes::serve(listener, &config, async {
+        spokes::serve(listener, None, &config, async {
             let _ = stopped.await;
         })
         .await

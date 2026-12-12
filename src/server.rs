@@ -1,10 +1,12 @@
 //! HTTP wiring: Streamable HTTP MCP on `/mcp` (stateless), the read-only JSON API on
-//! `/api` (see `api.rs`) and a `/health` probe.
+//! `/api` (see `api.rs`) and a `/health` probe. The same app is served on the LAN listener
+//! as it is and, when configured, on the public listener with `/mcp` behind a token.
 
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::routing::get;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -12,8 +14,21 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use crate::config::Config;
 use crate::tools::{Db, Spokes};
 
-/// Opens the database and builds the app router.
+/// The routers for each listener; both share one database connection and MCP service.
+pub struct Apps {
+    /// `SPOKES_BIND`: everything open, as it has always been.
+    pub lan: Router,
+    /// `SPOKES_PUBLIC_BIND`: the same routes, with `/mcp` needing `SPOKES_MCP_TOKEN`.
+    pub public: Option<Router>,
+}
+
+/// Opens the database and builds the LAN app router.
 pub fn app(config: &Config) -> anyhow::Result<Router> {
+    Ok(apps(config)?.lan)
+}
+
+/// Opens the database and builds the router for each configured listener.
+pub fn apps(config: &Config) -> anyhow::Result<Apps> {
     let conn = crate::db::open(&config.db_path)?;
     let db: Db = Arc::new(Mutex::new(conn));
 
@@ -45,10 +60,21 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
     // Opened after `db::open` has created and migrated the file.
     let api = crate::api::router(config)?;
 
-    Ok(Router::new()
-        .nest_service("/mcp", mcp)
+    let rest = Router::new()
         .nest("/api", api)
-        .route("/health", get(move || health(db.clone()))))
+        .route("/health", get(move || health(db.clone())));
+    let public = config.public.as_ref().map(|public| {
+        // route_layer guards the /mcp routes only; other paths are left as on the LAN.
+        Router::new()
+            .nest_service("/mcp", mcp.clone())
+            .route_layer(middleware::from_fn_with_state(
+                public.token.clone(),
+                crate::auth::require_token,
+            ))
+            .merge(rest.clone())
+    });
+    let lan = Router::new().nest_service("/mcp", mcp).merge(rest);
+    Ok(Apps { lan, public })
 }
 
 /// 200 "ok" when the database answers a trivial query.

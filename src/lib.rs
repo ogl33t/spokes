@@ -1,6 +1,7 @@
 //! Spokes Todo MCP: one self-hosted tree of to-dos served over MCP Streamable HTTP.
 
 pub mod api;
+pub mod auth;
 pub mod backup;
 pub mod config;
 pub mod db;
@@ -17,20 +18,48 @@ pub mod tools;
 
 use tokio::net::TcpListener;
 
-/// Serves the app on an already-bound listener until `shutdown` resolves.
+/// Serves the app on an already-bound LAN listener, and on the public listener when one is
+/// given, until `shutdown` resolves. A public listener needs `config.public` (its token).
 pub async fn serve(
     listener: TcpListener,
+    public_listener: Option<TcpListener>,
     config: &config::Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let app = server::app(config)?;
+    let apps = server::apps(config)?;
+    let public = match (public_listener, apps.public) {
+        (Some(listener), Some(app)) => Some((listener, app)),
+        (None, _) => None,
+        (Some(_), None) => anyhow::bail!("a public listener needs SPOKES_MCP_TOKEN"),
+    };
     let timer = config
         .backup
         .clone()
         .map(|cfg| backup::spawn(config.db_path.clone(), cfg));
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    // One shutdown signal stops both listeners.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let signal = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    };
+    let lan = axum::serve(listener, apps.lan).with_graceful_shutdown(signal(stopped.clone()));
+    let public = public.map(|(listener, app)| {
+        axum::serve(listener, app).with_graceful_shutdown(signal(stopped.clone()))
+    });
+    let trigger = async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    };
+    let serving = async {
+        match public {
+            Some(public) => tokio::try_join!(lan.into_future(), public.into_future()).map(|_| ()),
+            None => lan.await,
+        }
+    };
+    tokio::pin!(serving);
+    let result = tokio::select! {
+        result = &mut serving => result,
+        () = trigger => serving.await,
+    };
     if let Some(timer) = timer {
         timer.abort();
     }

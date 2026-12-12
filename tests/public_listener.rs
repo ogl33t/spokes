@@ -126,6 +126,7 @@ async fn public_mcp_needs_the_token_and_the_lan_stays_open() {
         public: Some(PublicConfig {
             bind: public_addr,
             token: McpToken::new(TOKEN).unwrap(),
+            oauth: None,
         }),
     };
     let (stop, stopped) = oneshot::channel::<()>();

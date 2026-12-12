@@ -67,6 +67,12 @@ async fn run() -> anyhow::Result<()> {
     );
     if let Some(public) = &config.public {
         tracing::info!(bind = %public.bind, "public listener: /mcp needs the bearer token");
+        if let Some(oauth) = &public.oauth {
+            tracing::info!(
+                issuer = %oauth.public_url,
+                "Google sign-in is on: /mcp also accepts access tokens issued at /oauth"
+            );
+        }
     }
     spokes::serve(listener, public_listener, &config, shutdown_signal()).await?;
     tracing::info!("spokes stopped");

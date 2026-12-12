@@ -10,6 +10,7 @@ pub mod guide;
 pub mod hints;
 pub mod migrate_source;
 pub mod model;
+pub mod oauth;
 pub mod recur;
 pub mod server;
 pub mod store;

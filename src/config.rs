@@ -38,6 +38,114 @@ pub struct PublicConfig {
     pub bind: SocketAddr,
     /// `SPOKES_MCP_TOKEN`: the static bearer token `/mcp` accepts there.
     pub token: crate::auth::McpToken,
+    /// Google sign-in for connectors (the four OAuth settings, all or none); `None` leaves
+    /// the static token as the only way in.
+    pub oauth: Option<OAuthSettings>,
+}
+
+/// The names of the four OAuth settings, in the order they are documented.
+pub const OAUTH_SETTINGS: [&str; 4] = [
+    "SPOKES_PUBLIC_URL",
+    "SPOKES_GOOGLE_CLIENT_ID",
+    "SPOKES_GOOGLE_CLIENT_SECRET",
+    "SPOKES_OAUTH_ALLOWED_EMAIL",
+];
+
+/// Spokes as its own OAuth server on the public listener, signing the owner in with Google.
+#[derive(Clone)]
+pub struct OAuthSettings {
+    /// `SPOKES_PUBLIC_URL`: the origin clients reach the public listener at, e.g.
+    /// `https://spokes.example.com`; the OAuth issuer. Kept without a trailing slash.
+    pub public_url: String,
+    /// `SPOKES_GOOGLE_CLIENT_ID`: the Google OAuth client the owner signs in through.
+    pub google_client_id: String,
+    /// `SPOKES_GOOGLE_CLIENT_SECRET`: that client's secret.
+    pub google_client_secret: String,
+    /// `SPOKES_OAUTH_ALLOWED_EMAIL`: the one Google account that may sign in.
+    pub allowed_email: String,
+    /// Where Google is: its production endpoints, unless a test points them at a fake.
+    pub google: crate::oauth::GoogleEndpoints,
+}
+
+impl OAuthSettings {
+    /// Reads the four settings in the order of [`OAUTH_SETTINGS`]: `None` when none is
+    /// set, an error naming the missing ones when only some are.
+    pub fn from_values(values: [Option<String>; 4]) -> anyhow::Result<Option<Self>> {
+        let missing: Vec<&str> = OAUTH_SETTINGS
+            .iter()
+            .zip(&values)
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .collect();
+        if missing.len() == OAUTH_SETTINGS.len() {
+            return Ok(None);
+        }
+        let [
+            Some(public_url),
+            Some(client_id),
+            Some(client_secret),
+            Some(email),
+        ] = values
+        else {
+            let set: Vec<&str> = OAUTH_SETTINGS
+                .iter()
+                .filter(|name| !missing.contains(name))
+                .copied()
+                .collect();
+            let (is, are) = (
+                if set.len() == 1 { "is" } else { "are" },
+                if missing.len() == 1 { "is" } else { "are" },
+            );
+            anyhow::bail!(
+                "{} {is} set but {} {are} missing: set all four or none",
+                set.join(", "),
+                missing.join(", ")
+            );
+        };
+        Ok(Some(Self {
+            public_url: public_origin(&public_url)?,
+            google_client_id: client_id.trim().to_string(),
+            google_client_secret: client_secret.trim().to_string(),
+            allowed_email: email.trim().to_string(),
+            google: crate::oauth::GoogleEndpoints::google(),
+        }))
+    }
+}
+
+/// The Debug form never shows the secret, and the email only as `<set>`.
+impl std::fmt::Debug for OAuthSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthSettings")
+            .field("public_url", &self.public_url)
+            .field("google_client_id", &self.google_client_id)
+            .field("google_client_secret", &"<redacted>")
+            .field("allowed_email", &"<set>")
+            .field("google", &self.google)
+            .finish()
+    }
+}
+
+/// `SPOKES_PUBLIC_URL` as an origin without a trailing slash: `http` or `https`, a host,
+/// and nothing after it (the well-known metadata paths hang off the root).
+fn public_origin(value: &str) -> anyhow::Result<String> {
+    let value = value.trim();
+    let invalid = || {
+        anyhow::anyhow!(
+            "SPOKES_PUBLIC_URL '{value}' must be an http(s) origin with no path, e.g. https://spokes.example.com"
+        )
+    };
+    let url = url::Url::parse(value).map_err(|_| invalid())?;
+    let is_origin = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    if !is_origin {
+        return Err(invalid());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 /// The in-process backup timer (the one scheduled job in spokes).
@@ -120,7 +228,12 @@ impl Config {
                 _ => anyhow::bail!("SPOKES_HINTS '{v}' must be 1 or 0 (on or off)"),
             },
         };
+        let oauth = OAuthSettings::from_values(OAUTH_SETTINGS.map(get))?;
         let public = match (get("SPOKES_PUBLIC_BIND"), get("SPOKES_MCP_TOKEN")) {
+            (None, None) if oauth.is_some() => anyhow::bail!(
+                "{} are set but SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing: Google sign-in is served on the public listener only",
+                OAUTH_SETTINGS.join(", ")
+            ),
             (None, None) => None,
             (Some(_), None) => anyhow::bail!(
                 "SPOKES_PUBLIC_BIND is set but SPOKES_MCP_TOKEN is missing: set both or neither"
@@ -135,6 +248,7 @@ impl Config {
                 Some(PublicConfig {
                     bind: public_bind,
                     token: crate::auth::McpToken::new(token)?,
+                    oauth,
                 })
             }
         };
@@ -148,5 +262,102 @@ impl Config {
             hints,
             public,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(set: [bool; 4]) -> [Option<String>; 4] {
+        let all = [
+            "https://spokes.example.com/",
+            "client-id.apps.googleusercontent.com",
+            "hunter2-google-secret",
+            " Owner@Example.com ",
+        ];
+        std::array::from_fn(|i| set[i].then(|| all[i].to_string()))
+    }
+
+    #[test]
+    fn oauth_is_off_when_none_of_the_four_is_set() {
+        assert!(
+            OAuthSettings::from_values(values([false; 4]))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn oauth_is_on_when_all_four_are_set() {
+        let settings = OAuthSettings::from_values(values([true; 4]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.public_url, "https://spokes.example.com");
+        assert_eq!(settings.allowed_email, "Owner@Example.com");
+        assert_eq!(
+            settings.google.authorization_endpoint.as_str(),
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        );
+    }
+
+    #[test]
+    fn a_partial_oauth_setting_names_what_is_missing() {
+        let err = OAuthSettings::from_values(values([true, false, false, false]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "SPOKES_PUBLIC_URL is set but SPOKES_GOOGLE_CLIENT_ID, SPOKES_GOOGLE_CLIENT_SECRET, SPOKES_OAUTH_ALLOWED_EMAIL are missing: set all four or none"
+        );
+        let err = OAuthSettings::from_values(values([true, true, true, false]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("but SPOKES_OAUTH_ALLOWED_EMAIL is missing: set all four or none"),
+            "{err}"
+        );
+        assert!(!err.contains("hunter2"), "{err}");
+        // Each single missing one is named.
+        for (i, name) in OAUTH_SETTINGS.iter().enumerate() {
+            let mut set = [true; 4];
+            set[i] = false;
+            let err = OAuthSettings::from_values(values(set))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("but {name} is missing")), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_public_url_must_be_an_origin() {
+        for good in [
+            ("https://spokes.example.com", "https://spokes.example.com"),
+            ("https://spokes.example.com/", "https://spokes.example.com"),
+            ("http://127.0.0.1:8790", "http://127.0.0.1:8790"),
+        ] {
+            assert_eq!(public_origin(good.0).unwrap(), good.1);
+        }
+        for bad in [
+            "spokes.example.com",
+            "ftp://spokes.example.com",
+            "https://spokes.example.com/mcp",
+            "https://spokes.example.com/?x=1",
+            "https://user@spokes.example.com",
+            "https://",
+        ] {
+            let err = public_origin(bad).unwrap_err().to_string();
+            assert!(err.contains("SPOKES_PUBLIC_URL"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_secret_or_the_email() {
+        let settings = OAuthSettings::from_values(values([true; 4]))
+            .unwrap()
+            .unwrap();
+        let shown = format!("{settings:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.to_lowercase().contains("owner@"), "{shown}");
     }
 }

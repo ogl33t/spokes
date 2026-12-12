@@ -1,6 +1,6 @@
 [package]
 name = "spokes"
-version = "0.40.0"
+version = "0.41.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Spokes Todo MCP: one self-hosted tree of to-dos for any MCP-capable model"
@@ -9,18 +9,26 @@ publish = false
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8.9"
+# OAuth codes, tokens and JWT segments (src/oauth); already in the tree through reqwest.
+base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10.4"
+# Google sign-in (src/oauth): the calls to Google's token and keys endpoints. rustls only, no OpenSSL.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# The Google ID token's RS256 signature, SHA-256 and random secrets (src/oauth).
+ring = "0.17.14"
 # The 2026-07-28 MCP support is new; pin the SDK exactly and read its changelog before bumping.
 rmcp = { version = "=3.11.0", features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["compression-gzip"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+url = "2.5.9"
 
 [profile.release]
 strip = true

@@ -1,6 +1,7 @@
 //! HTTP wiring: Streamable HTTP MCP on `/mcp` (stateless), the read-only JSON API on
 //! `/api` (see `api.rs`) and a `/health` probe. The same app is served on the LAN listener
-//! as it is and, when configured, on the public listener with `/mcp` behind a token.
+//! as it is and, when configured, on the public listener with `/mcp` behind a token; there
+//! the OAuth routes (`oauth::routes`) are served too when Google sign-in is configured.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +19,8 @@ use crate::tools::{Db, Spokes};
 pub struct Apps {
     /// `SPOKES_BIND`: everything open, as it has always been.
     pub lan: Router,
-    /// `SPOKES_PUBLIC_BIND`: the same routes, with `/mcp` needing `SPOKES_MCP_TOKEN`.
+    /// `SPOKES_PUBLIC_BIND`: the same routes, with `/mcp` needing `SPOKES_MCP_TOKEN` or an
+    /// access token Spokes issued, plus the OAuth routes when Google sign-in is configured.
     pub public: Option<Router>,
 }
 
@@ -63,16 +65,31 @@ pub fn apps(config: &Config) -> anyhow::Result<Apps> {
     let rest = Router::new()
         .nest("/api", api)
         .route("/health", get(move || health(db.clone())));
-    let public = config.public.as_ref().map(|public| {
-        // route_layer guards the /mcp routes only; other paths are left as on the LAN.
-        Router::new()
-            .nest_service("/mcp", mcp.clone())
-            .route_layer(middleware::from_fn_with_state(
-                public.token.clone(),
-                crate::auth::require_token,
-            ))
-            .merge(rest.clone())
-    });
+    let public = match &config.public {
+        None => None,
+        Some(public) => {
+            let oauth = match &public.oauth {
+                None => None,
+                Some(settings) => {
+                    let auth_db = config.db_path.with_file_name(crate::oauth::AUTH_DB_FILE);
+                    Some(Arc::new(crate::oauth::open(settings, &auth_db)?))
+                }
+            };
+            let auth = crate::auth::McpAuth::new(public.token.clone(), oauth.clone());
+            // route_layer guards the /mcp routes only; other paths are left as on the LAN.
+            let mut router = Router::new()
+                .nest_service("/mcp", mcp.clone())
+                .route_layer(middleware::from_fn_with_state(
+                    auth,
+                    crate::auth::require_token,
+                ))
+                .merge(rest.clone());
+            if let Some(oauth) = oauth {
+                router = router.merge(crate::oauth::routes::router(oauth));
+            }
+            Some(router)
+        }
+    };
     let lan = Router::new().nest_service("/mcp", mcp).merge(rest);
     Ok(Apps { lan, public })
 }

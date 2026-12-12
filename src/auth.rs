@@ -1,4 +1,5 @@
-//! Access to `/mcp` on the public listener: a static bearer token (`SPOKES_MCP_TOKEN`).
+//! Access to `/mcp` on the public listener: the static bearer token (`SPOKES_MCP_TOKEN`)
+//! or, when OAuth is configured, an access token Spokes issued (`crate::oauth`).
 //! The LAN listener stays open; only the public router wraps `/mcp` in [`require_token`].
 
 use std::sync::Arc;
@@ -7,6 +8,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+
+use crate::oauth::AuthorizationServer;
 
 /// The shortest token accepted: the public listener faces the internet.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -40,7 +43,7 @@ impl std::fmt::Debug for McpToken {
 }
 
 /// Compares every byte of the longer input, so the time taken reveals only the lengths.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let len = a.len().max(b.len());
     let mut diff = u8::from(a.len() != b.len());
     for i in 0..len {
@@ -71,31 +74,87 @@ fn presented(req: &Request) -> Presented<'_> {
     }
 }
 
-/// Middleware: passes the request on only with `Authorization: Bearer <SPOKES_MCP_TOKEN>`.
-pub async fn require_token(State(token): State<McpToken>, req: Request, next: Next) -> Response {
-    match presented(&req) {
-        Presented::Bearer(t) if token.matches(t) => next.run(req).await,
-        Presented::Bearer(_) => unauthorized(true),
-        Presented::Nothing => unauthorized(false),
+/// What the public `/mcp` guard checks a bearer token against.
+#[derive(Clone)]
+pub struct McpAuth {
+    token: McpToken,
+    oauth: Option<Arc<AuthorizationServer>>,
+    /// `, resource_metadata="..."` for the challenge when OAuth is on, else empty.
+    resource_metadata: Arc<str>,
+}
+
+impl McpAuth {
+    /// With `oauth`, an issued access token opens `/mcp` too and every 401 points clients
+    /// at the protected-resource metadata.
+    pub fn new(token: McpToken, oauth: Option<Arc<AuthorizationServer>>) -> Self {
+        let resource_metadata = oauth
+            .as_ref()
+            .map(|server| {
+                format!(
+                    r#", resource_metadata="{}""#,
+                    server.resource_metadata_url()
+                )
+            })
+            .unwrap_or_default();
+        McpAuth {
+            token,
+            oauth,
+            resource_metadata: resource_metadata.into(),
+        }
+    }
+
+    /// Whether `presented` is the static token or a live access token Spokes issued.
+    async fn accepts(&self, presented: &str) -> Result<bool, crate::oauth::StoreError> {
+        if self.token.matches(presented) {
+            return Ok(true);
+        }
+        match &self.oauth {
+            // An empty bearer can never be a token; skip the lookup.
+            Some(server) if !presented.is_empty() => server.verify_access_token(presented).await,
+            _ => Ok(false),
+        }
     }
 }
 
-/// 401 with a JSON body and a `WWW-Authenticate: Bearer` challenge (RFC 6750).
-fn unauthorized(wrong_token: bool) -> Response {
-    let (challenge, description) = if wrong_token {
+/// Middleware: passes the request on only with `Authorization: Bearer <token>`, where the
+/// token is `SPOKES_MCP_TOKEN` or a live access token. Never logs the header or the token.
+pub async fn require_token(State(auth): State<McpAuth>, req: Request, next: Next) -> Response {
+    let presented = match presented(&req) {
+        Presented::Nothing => return unauthorized(&auth, false),
+        Presented::Bearer(token) => token.to_owned(),
+    };
+    match auth.accepts(&presented).await {
+        Ok(true) => next.run(req).await,
+        Ok(false) => unauthorized(&auth, true),
+        Err(error) => {
+            tracing::error!(%error, "checking an access token failed");
+            let body = serde_json::json!({
+                "error": "temporarily_unavailable",
+                "error_description": "the token could not be checked; try again",
+            });
+            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+        }
+    }
+}
+
+/// 401 with a JSON body and a `WWW-Authenticate: Bearer` challenge (RFC 6750), which names
+/// the protected-resource metadata (RFC 9728) when OAuth is on.
+fn unauthorized(auth: &McpAuth, wrong_token: bool) -> Response {
+    let (error, description) = if wrong_token {
         (
-            r#"Bearer realm="spokes", error="invalid_token""#,
+            r#", error="invalid_token""#,
             "the bearer token is not valid",
         )
     } else {
-        (r#"Bearer realm="spokes""#, "a bearer token is required")
+        ("", "a bearer token is required")
     };
+    let challenge = format!(r#"Bearer realm="spokes"{error}{}"#, auth.resource_metadata);
     let body = serde_json::json!({"error": "invalid_token", "error_description": description});
     let mut res = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
-    res.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static(challenge),
-    );
+    if let Ok(challenge) = HeaderValue::from_str(&challenge) {
+        res.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+    }
     res
 }
 

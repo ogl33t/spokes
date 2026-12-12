@@ -2,15 +2,22 @@
 # Acceptance checks for Spokes, one per slice, against a running server.
 #
 #   scripts/verify                 build, start a throwaway server (temp database, both
-#                                  listeners, a generated token), check it, stop it
+#                                  listeners, a generated token, Google sign-in on), check
+#                                  it, stop it
 #   scripts/verify <lan-url>       check a running server, e.g. http://kdev3:10050
 #
 # Against a running server, the public listener is checked too when
 #   SPOKES_VERIFY_PUBLIC_URL=<url>    is set (401 without a token), and
-#   SPOKES_MCP_TOKEN=<token>          is set as well (initialize + tools/list with it).
+#   SPOKES_MCP_TOKEN=<token>          is set as well (initialize + tools/list with it), and
+#   SPOKES_VERIFY_ISSUER=<url>        is set as well (Google sign-in: the OAuth metadata
+#                                     names that issuer, e.g. https://spokes.ogl33t.com, and
+#                                     /oauth/authorize sends a newly registered client to
+#                                     accounts.google.com; each run registers one client).
+#                                     Without it the OAuth checks run only if the listener
+#                                     serves the metadata, against the issuer it names.
 # The token is never printed.
 #
-# Needs curl and jq. Exits non-zero at the first failed check.
+# Needs curl, jq and python3. Exits non-zero at the first failed check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -93,6 +100,96 @@ check_public_accepts() {
   check_tools "public"
 }
 
+# --- SPOKE-900: Spokes as its own OAuth server on the public listener, Google sign-in ---
+# check_oauth <public-base> <issuer, or "" to take the one the metadata names>
+check_oauth() {
+  local base=$1 issuer=$2 status meta got challenge client location verifier challenge_s256
+  meta=$base/.well-known/oauth-authorization-server
+  status=$(curl -sS -o "$BODY" -w '%{http_code}' "$meta")
+  if [ "$status" = 404 ] && [ -z "$issuer" ]; then
+    pass "public listener serves no OAuth metadata: Google sign-in is off there (skipped)"
+    return 0
+  fi
+  [ "$status" = 200 ] || fail "$meta: HTTP $status"
+  got=$(jq -r .issuer "$BODY")
+  [ -n "$issuer" ] || issuer=$got
+  [ "$got" = "$issuer" ] || fail "OAuth metadata issuer '$got', expected '$issuer'"
+  for field in authorization_endpoint:/oauth/authorize token_endpoint:/oauth/token registration_endpoint:/oauth/register; do
+    got=$(jq -r ".${field%%:*}" "$BODY")
+    [ "$got" = "$issuer${field#*:}" ] || fail "OAuth metadata ${field%%:*} is '$got'"
+  done
+  [ "$(jq -c .code_challenge_methods_supported "$BODY")" = '["S256"]' ] || fail "PKCE methods: $(cat "$BODY")"
+  pass "OAuth metadata: issuer $issuer, endpoints under it, S256 only"
+  curl -fsS -o "$BODY" "$base/.well-known/openid-configuration" || fail "no /.well-known/openid-configuration"
+  [ "$(jq -r .issuer "$BODY")" = "$issuer" ] || fail "openid-configuration issuer: $(cat "$BODY")"
+  for path in /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp; do
+    curl -fsS -o "$BODY" "$base$path" || fail "no $path"
+    [ "$(jq -r .resource "$BODY")" = "$issuer/mcp" ] || fail "$path resource: $(cat "$BODY")"
+    [ "$(jq -r '.authorization_servers[0]' "$BODY")" = "$issuer" ] || fail "$path: $(cat "$BODY")"
+  done
+  pass "protected-resource metadata: resource $issuer/mcp, authorization server $issuer"
+
+  status=$(mcp "$base" initialize)
+  [ "$status" = 401 ] || fail "public initialize without a token: HTTP $status, expected 401"
+  challenge=$(grep -i '^www-authenticate:' "$HEADERS" | tr -d '\r' || true)
+  [[ "$challenge" == *"resource_metadata=\"$issuer/.well-known/oauth-protected-resource/mcp\""* ]] ||
+    fail "the 401 does not point at the resource metadata: '$challenge'"
+  pass "public 401 names the metadata: $challenge"
+
+  status=$(curl -sS -o "$BODY" -w '%{http_code}' -H 'content-type: application/json' \
+    --data '{"client_name":"scripts/verify","redirect_uris":["http://localhost:8976/callback"]}' \
+    "$base/oauth/register")
+  [ "$status" = 201 ] || fail "POST /oauth/register: HTTP $status $(cat "$BODY")"
+  client=$(jq -r .client_id "$BODY")
+  [ "$(jq -r 'has("client_secret")' "$BODY")" = false ] || fail "a public client was given a secret"
+  pass "POST /oauth/register: HTTP 201, a public client (no secret)"
+  status=$(curl -sS -o "$BODY" -w '%{http_code}' -H 'content-type: application/json' \
+    --data '{"redirect_uris":["http://example.com/callback"]}' "$base/oauth/register")
+  [ "$status" = 400 ] && [ "$(jq -r .error "$BODY")" = invalid_redirect_uri ] ||
+    fail "a plain-http redirect was not refused: HTTP $status $(cat "$BODY")"
+  pass "POST /oauth/register with a plain-http redirect: HTTP 400 invalid_redirect_uri"
+
+  verifier=$(openssl rand -hex 32)
+  challenge_s256=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+  location=$(curl -sS -o /dev/null -D "$HEADERS" -w '%{http_code}' -G "$base/oauth/authorize" \
+    --data-urlencode response_type=code --data-urlencode "client_id=$client" \
+    --data-urlencode redirect_uri=http://localhost:8976/callback \
+    --data-urlencode "code_challenge=$challenge_s256" --data-urlencode code_challenge_method=S256 \
+    --data-urlencode state=verify-state)
+  [ "$location" = 302 ] || fail "GET /oauth/authorize: HTTP $location, expected 302"
+  location=$(grep -i '^location:' "$HEADERS" | tr -d '\r' | cut -d' ' -f2-)
+  [[ "$location" == https://accounts.google.com/o/oauth2/v2/auth\?* ]] ||
+    fail "/oauth/authorize did not redirect to Google: ${location%%\?*}"
+  [[ "$location" == *"redirect_uri=$(printf '%s' "$issuer/oauth/google/callback" | jq -sRr @uri)"* ]] ||
+    fail "Google is not sent back to $issuer/oauth/google/callback"
+  [[ "$location" == *code_challenge_method=S256* && "$location" == *scope=openid+email* ]] ||
+    fail "the Google redirect lacks PKCE or the openid email scope"
+  pass "GET /oauth/authorize after the registration: HTTP 302 to ${location%%\?*}, back to $issuer/oauth/google/callback"
+  status=$(curl -sS -o "$BODY" -D "$HEADERS" -w '%{http_code}' -G "$base/oauth/authorize" \
+    --data-urlencode response_type=code --data-urlencode "client_id=$client" \
+    --data-urlencode redirect_uri=https://evil.example/callback \
+    --data-urlencode "code_challenge=$challenge_s256" --data-urlencode code_challenge_method=S256)
+  [ "$status" = 400 ] || fail "an unregistered redirect_uri: HTTP $status, expected 400"
+  ! grep -qi '^location:' "$HEADERS" || fail "an unregistered redirect_uri was redirected to"
+  pass "GET /oauth/authorize with an unregistered redirect_uri: HTTP 400, no redirect"
+  status=$(curl -sS -o "$BODY" -w '%{http_code}' --data-urlencode grant_type=authorization_code \
+    --data-urlencode code=not-a-code --data-urlencode "code_verifier=$verifier" \
+    --data-urlencode "client_id=$client" "$base/oauth/token")
+  [ "$status" = 400 ] && [ "$(jq -r .error "$BODY")" = invalid_grant ] ||
+    fail "a made-up code: HTTP $status $(cat "$BODY")"
+  pass "POST /oauth/token with a made-up code: HTTP 400 invalid_grant"
+}
+
+# The LAN listener serves none of the OAuth routes.
+check_lan_has_no_oauth() {
+  local base=$1 path status
+  for path in /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /oauth/authorize; do
+    status=$(curl -sS -o /dev/null -w '%{http_code}' "$base$path")
+    [ "$status" = 404 ] || fail "LAN $path: HTTP $status, expected 404"
+  done
+  pass "LAN listener serves no OAuth routes (404)"
+}
+
 TMP=$(mktemp -d)
 BODY=$TMP/body
 HEADERS=$TMP/headers
@@ -114,6 +211,9 @@ if [ $# -ge 1 ]; then
     if [ -n "${SPOKES_MCP_TOKEN:-}" ]; then
       check_public_accepts "${SPOKES_VERIFY_PUBLIC_URL%/}" "$SPOKES_MCP_TOKEN"
     fi
+    check_oauth "${SPOKES_VERIFY_PUBLIC_URL%/}" "${SPOKES_VERIFY_ISSUER:-}"
+  elif [ -n "${SPOKES_VERIFY_ISSUER:-}" ]; then
+    fail "SPOKES_VERIFY_ISSUER needs SPOKES_VERIFY_PUBLIC_URL (the OAuth routes are on the public listener)"
   fi
   echo "verify: all checks passed"
   exit 0
@@ -126,7 +226,16 @@ free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",
 LAN_PORT=$(free_port)
 PUBLIC_PORT=$(free_port)
 TOKEN=$(openssl rand -hex 32)
-clean_env=(env -u SPOKES_BACKUP_DIR -u SPOKES_ALLOWED_HOSTS -u SPOKES_ALLOWED_ORIGINS -u SPOKES_PUBLIC_BIND -u SPOKES_MCP_TOKEN)
+clean_env=(env -u SPOKES_BACKUP_DIR -u SPOKES_ALLOWED_HOSTS -u SPOKES_ALLOWED_ORIGINS -u SPOKES_PUBLIC_BIND -u SPOKES_MCP_TOKEN
+  -u SPOKES_PUBLIC_URL -u SPOKES_GOOGLE_CLIENT_ID -u SPOKES_GOOGLE_CLIENT_SECRET -u SPOKES_OAUTH_ALLOWED_EMAIL)
+# Throwaway Google sign-in settings: enough to serve the OAuth routes and send a browser
+# to Google; nobody can finish a sign-in with them.
+ISSUER=http://127.0.0.1:$PUBLIC_PORT
+GOOGLE_SECRET=$(openssl rand -hex 16)
+ALLOWED_EMAIL=verify-owner@example.com
+oauth_env=(SPOKES_PUBLIC_URL="$ISSUER" SPOKES_GOOGLE_CLIENT_ID=verify.apps.googleusercontent.com
+  SPOKES_GOOGLE_CLIENT_SECRET="$GOOGLE_SECRET" SPOKES_OAUTH_ALLOWED_EMAIL="$ALLOWED_EMAIL")
+user_version() { python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$1"; }
 
 # SPOKE-899: a partial setting refuses to start, naming what is missing.
 out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
@@ -139,9 +248,40 @@ out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$L
 [[ "$out" != *"$TOKEN"* ]] || fail "the token was printed"
 pass "SPOKES_MCP_TOKEN alone: exits non-zero: ${out##*ERROR }"
 
+# SPOKE-900: the four Google sign-in settings are all or none, and need the public listener.
+out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT SPOKES_MCP_TOKEN="$TOKEN" \
+  SPOKES_PUBLIC_URL="$ISSUER" SPOKES_GOOGLE_CLIENT_SECRET="$GOOGLE_SECRET" "$BIN" 2>&1) &&
+  fail "started with two of the four Google sign-in settings"
+[[ "$out" == *"SPOKES_GOOGLE_CLIENT_ID, SPOKES_OAUTH_ALLOWED_EMAIL are missing: set all four or none"* ]] ||
+  fail "partial Google sign-in setting said: $out"
+[[ "$out" != *"$GOOGLE_SECRET"* && "$out" != *"$TOKEN"* ]] || fail "a secret was printed"
+pass "two of the four Google sign-in settings: exits non-zero: ${out##*ERROR }"
+out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  "${oauth_env[@]}" "$BIN" 2>&1) && fail "started with Google sign-in and no public listener"
+[[ "$out" == *"SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing"* ]] ||
+  fail "Google sign-in without the public listener said: $out"
+[[ "$out" != *"$GOOGLE_SECRET"* && "$out" != *"$ALLOWED_EMAIL"* ]] || fail "a secret was printed"
+pass "Google sign-in without the public listener: exits non-zero: ${out##*ERROR }"
+[ ! -e "$TMP/auth.db" ] || fail "a refused start created auth.db"
+
+# SPOKE-900: a first start without Google sign-in fixes what the to-do database looks like
+# before this slice's settings are turned on.
+"${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
+  "$BIN" >"$TMP/first.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+  curl -fsS "http://127.0.0.1:$LAN_PORT/health" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+kill "$SERVER_PID" && wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+VERSION_BEFORE=$(user_version "$TMP/spokes.db")
+[ ! -e "$TMP/auth.db" ] || fail "auth.db exists without the Google sign-in settings"
+
 "${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
   SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT SPOKES_MCP_TOKEN="$TOKEN" SPOKES_LOG=debug \
-  "$BIN" >"$TMP/server.log" 2>&1 &
+  "${oauth_env[@]}" "$BIN" >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
   curl -fsS "http://127.0.0.1:$PUBLIC_PORT/health" >/dev/null 2>&1 && break
@@ -151,8 +291,25 @@ echo "verify against a local server: LAN 127.0.0.1:$LAN_PORT, public 127.0.0.1:$
 check_lan "http://127.0.0.1:$LAN_PORT" "$VERSION"
 check_public_refuses "http://127.0.0.1:$PUBLIC_PORT"
 check_public_accepts "http://127.0.0.1:$PUBLIC_PORT" "$TOKEN"
+check_oauth "http://127.0.0.1:$PUBLIC_PORT" "$ISSUER"
+check_lan_has_no_oauth "http://127.0.0.1:$LAN_PORT"
+# The static token still opens /mcp after the OAuth checks registered a client.
+check_public_accepts "http://127.0.0.1:$PUBLIC_PORT" "$TOKEN"
 if grep -qF "$TOKEN" "$TMP/server.log" || grep -qi authorization "$TMP/server.log"; then
   fail "the token or the Authorization header reached the server log"
 fi
 pass "server log ($(wc -l <"$TMP/server.log" | tr -d ' ') lines at debug) never shows the token or Authorization"
+if grep -qF "$GOOGLE_SECRET" "$TMP/server.log" || grep -qiF "$ALLOWED_EMAIL" "$TMP/server.log"; then
+  fail "the Google client secret or the allowed email reached the server log"
+fi
+pass "server log never shows the Google client secret or the allowed email"
+# SPOKE-900: the OAuth state is in auth.db beside the to-do database, whose schema version
+# is what it was before Google sign-in was turned on.
+VERSION_AFTER=$(user_version "$TMP/spokes.db")
+[ "$VERSION_AFTER" = "$VERSION_BEFORE" ] || fail "spokes.db user_version went from $VERSION_BEFORE to $VERSION_AFTER"
+TABLES=$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM sqlite_master WHERE name LIKE \"oauth%\"").fetchone()[0])' "$TMP/spokes.db")
+[ "$TABLES" = 0 ] || fail "spokes.db holds $TABLES oauth tables"
+CLIENTS=$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM oauth_clients").fetchone()[0])' "$TMP/auth.db")
+[ "$CLIENTS" = 1 ] || fail "auth.db holds $CLIENTS clients, expected the 1 just registered"
+pass "spokes.db user_version $VERSION_BEFORE before and $VERSION_AFTER after, no oauth tables in it; auth.db beside it holds the registered client"
 echo "verify: all checks passed"

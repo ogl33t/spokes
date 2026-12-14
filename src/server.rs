@@ -65,33 +65,50 @@ pub fn apps(config: &Config) -> anyhow::Result<Apps> {
     let rest = Router::new()
         .nest("/api", api)
         .route("/health", get(move || health(db.clone())));
-    let public = match &config.public {
-        None => None,
-        Some(public) => {
-            let oauth = match &public.oauth {
-                None => None,
-                Some(settings) => {
-                    let auth_db = config.db_path.with_file_name(crate::oauth::AUTH_DB_FILE);
-                    Some(Arc::new(crate::oauth::open(settings, &auth_db)?))
-                }
-            };
-            let auth = crate::auth::McpAuth::new(public.token.clone(), oauth.clone());
-            // route_layer guards the /mcp routes only; other paths are left as on the LAN.
-            let mut router = Router::new()
-                .nest_service("/mcp", mcp.clone())
-                .route_layer(middleware::from_fn_with_state(
-                    auth,
-                    crate::auth::require_token,
-                ))
-                .merge(rest.clone());
-            if let Some(oauth) = oauth {
-                router = router.merge(crate::oauth::routes::router(oauth));
+    let public = config.public.as_ref().and_then(|public| {
+        let oauth = public
+            .oauth
+            .as_ref()
+            .map(|settings| {
+                let auth_db = config.db_path.with_file_name(crate::oauth::AUTH_DB_FILE);
+                crate::oauth::open(settings, &auth_db).map(Arc::new)
+            })
+            .transpose();
+        let oauth = match oauth {
+            Ok(oauth) => oauth,
+            Err(e) => {
+                log_public_listener_off(&format!("{e:#}"));
+                return None;
             }
-            Some(router)
+        };
+        tracing::info!(bind = %public.bind, "public listener: /mcp needs the bearer token");
+        if let Some(settings) = &public.oauth {
+            tracing::info!(
+                issuer = %settings.public_url,
+                "Google sign-in is on: /mcp also accepts access tokens issued at /oauth"
+            );
         }
-    };
+        let auth = crate::auth::McpAuth::new(public.token.clone(), oauth.clone());
+        // route_layer guards the /mcp routes only; other paths are left as on the LAN.
+        let mut router = Router::new()
+            .nest_service("/mcp", mcp.clone())
+            .route_layer(middleware::from_fn_with_state(
+                auth,
+                crate::auth::require_token,
+            ))
+            .merge(rest.clone());
+        if let Some(oauth) = oauth {
+            router = router.merge(crate::oauth::routes::router(oauth));
+        }
+        Some(router)
+    });
     let lan = Router::new().nest_service("/mcp", mcp).merge(rest);
     Ok(Apps { lan, public })
+}
+
+/// The one way a public listener that cannot be served is reported.
+pub fn log_public_listener_off(fault: &str) {
+    tracing::error!("public listener is off, serving the LAN listener only: {fault}");
 }
 
 /// 200 "ok" when the database answers a trivial query.

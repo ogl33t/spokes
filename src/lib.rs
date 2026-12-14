@@ -20,7 +20,8 @@ pub mod tools;
 use tokio::net::TcpListener;
 
 /// Serves the app on an already-bound LAN listener, and on the public listener when one is
-/// given, until `shutdown` resolves. A public listener needs `config.public` (its token).
+/// given, until `shutdown` resolves. The public listener is closed when `config.public` is
+/// `None` or cannot be served.
 pub async fn serve(
     listener: TcpListener,
     public_listener: Option<TcpListener>,
@@ -30,8 +31,8 @@ pub async fn serve(
     let apps = server::apps(config)?;
     let public = match (public_listener, apps.public) {
         (Some(listener), Some(app)) => Some((listener, app)),
-        (None, _) => None,
-        (Some(_), None) => anyhow::bail!("a public listener needs SPOKES_MCP_TOKEN"),
+        // No app to serve on it (no settings, or `apps` logged why): the listener is closed.
+        _ => None,
     };
     let timer = config
         .backup

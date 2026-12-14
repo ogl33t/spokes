@@ -5,6 +5,8 @@
 //! Google (token endpoint and signing keys) is a small axum app on 127.0.0.1.
 
 mod common;
+#[path = "common/running.rs"]
+mod running;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,6 +23,7 @@ use reqwest::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
 };
 use reqwest::{StatusCode, Url, redirect};
+use running::{Running, free_addr};
 use serde_json::{Value, json};
 use spokes::auth::McpToken;
 use spokes::config::{Config, OAuthSettings, PublicConfig};
@@ -106,6 +109,7 @@ async fn start_with(dir: PathBuf, oauth: bool, google: FakeGoogle) -> Fixture {
                 google: google.endpoints(),
             }),
         }),
+        public_fault: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -1631,69 +1635,22 @@ fn spokes_command(dir: &Path, env: &[(&str, &str)]) -> Command {
     cmd
 }
 
-/// Runs the real binary with only the given SPOKES_* settings until it exits; (exit ok,
-/// all output). A binary still serving after ten seconds started: it is killed and
-/// reported as ok, so a setting that should have refused fails the test instead of
-/// hanging it.
-fn run_binary(dir: &Path, env: &[(&str, &str)]) -> (bool, String) {
-    let log = dir.join(format!("run-{}.log", DIRS.fetch_add(1, Ordering::SeqCst)));
-    let output = || {
-        Stdio::from(
-            std::fs::File::options()
-                .create(true)
-                .append(true)
-                .open(&log)
-                .unwrap(),
-        )
-    };
-    let mut child = Binary(
-        spokes_command(dir, env)
-            .env("SPOKES_BIND", "127.0.0.1:0")
-            .stdout(output())
-            .stderr(output())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let exited_ok = loop {
-        match child.0.try_wait().unwrap() {
-            Some(status) => break Some(status.success()),
-            None if std::time::Instant::now() >= deadline => break None,
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    };
-    drop(child);
-    let text = std::fs::read_to_string(&log).unwrap();
-    match exited_ok {
-        Some(ok) => (ok, text),
-        None => (
-            true,
-            format!("still serving after 10 s: it started\n{text}"),
-        ),
-    }
-}
-
 const PUBLIC_URL: (&str, &str) = ("SPOKES_PUBLIC_URL", "https://spokes.example.com");
 const CLIENT_ID: (&str, &str) = ("SPOKES_GOOGLE_CLIENT_ID", GOOGLE_CLIENT_ID);
 const CLIENT_SECRET: (&str, &str) = ("SPOKES_GOOGLE_CLIENT_SECRET", GOOGLE_CLIENT_SECRET);
 const EMAIL: (&str, &str) = ("SPOKES_OAUTH_ALLOWED_EMAIL", ALLOWED_EMAIL);
-const PUBLIC_BIND: (&str, &str) = ("SPOKES_PUBLIC_BIND", "127.0.0.1:0");
 const MCP_TOKEN: (&str, &str) = ("SPOKES_MCP_TOKEN", STATIC_TOKEN);
 
 #[test]
-fn a_partial_oauth_setting_refuses_to_start_naming_what_is_missing() {
+fn a_partial_oauth_setting_turns_the_public_listener_off_naming_what_is_missing() {
     let dir = temp_dir("partial");
+    let public = free_addr().to_string();
+    let public_bind = ("SPOKES_PUBLIC_BIND", public.as_str());
     let all = [PUBLIC_URL, CLIENT_ID, CLIENT_SECRET, EMAIL];
-    for missing in all {
-        let mut env = vec![PUBLIC_BIND, MCP_TOKEN];
-        env.extend(all.iter().filter(|setting| **setting != missing));
-        let (ok, out) = run_binary(&dir, &env);
-        assert!(!ok, "started without {}: {out}", missing.0);
-        assert!(
-            out.contains(&format!("{} is missing: set all four or none", missing.0)),
-            "names {}: {out}",
-            missing.0
-        );
+    let error_of = |env: &[(&str, &str)]| {
+        let running = Running::start(&dir, env);
+        assert!(std::net::TcpStream::connect(&public).is_err(), "{env:?}");
+        let out = running.output();
         for (what, secret) in [
             ("the Google client secret", GOOGLE_CLIENT_SECRET),
             ("the static token", STATIC_TOKEN),
@@ -1701,48 +1658,43 @@ fn a_partial_oauth_setting_refuses_to_start_naming_what_is_missing() {
         ] {
             assert!(!out.contains(secret), "{what} was printed");
         }
+        assert!(running.healthcheck_passes(), "{out}");
+        running.error_line()
+    };
+    for missing in all {
+        let mut env = vec![public_bind, MCP_TOKEN];
+        env.extend(all.iter().filter(|setting| **setting != missing));
+        let error = error_of(&env);
+        assert!(
+            error.contains(&format!("but {} is missing", missing.0)),
+            "names {}: {error}",
+            missing.0
+        );
     }
 
     // One alone names the other three.
-    let (ok, out) = run_binary(&dir, &[PUBLIC_BIND, MCP_TOKEN, PUBLIC_URL]);
-    assert!(!ok, "{out}");
+    let error = error_of(&[public_bind, MCP_TOKEN, PUBLIC_URL]);
     assert!(
-        out.contains(
-            "SPOKES_PUBLIC_URL is set but SPOKES_GOOGLE_CLIENT_ID, SPOKES_GOOGLE_CLIENT_SECRET, SPOKES_OAUTH_ALLOWED_EMAIL are missing"
+        error.contains(
+            "but SPOKES_GOOGLE_CLIENT_ID, SPOKES_GOOGLE_CLIENT_SECRET, SPOKES_OAUTH_ALLOWED_EMAIL are missing"
         ),
-        "{out}"
-    );
-
-    // All four without the public listener: there is nowhere to serve the sign-in.
-    let (ok, out) = run_binary(&dir, &all);
-    assert!(!ok, "{out}");
-    assert!(
-        out.contains("SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing"),
-        "{out}"
-    );
-    assert!(
-        !out.contains(GOOGLE_CLIENT_SECRET),
-        "the Google client secret was printed"
+        "{error}"
     );
 
     // A public URL that is not an origin.
-    let (ok, out) = run_binary(
-        &dir,
-        &[
-            PUBLIC_BIND,
-            MCP_TOKEN,
-            ("SPOKES_PUBLIC_URL", "spokes.example.com/mcp"),
-            CLIENT_ID,
-            CLIENT_SECRET,
-            EMAIL,
-        ],
-    );
-    assert!(!ok, "{out}");
+    let error = error_of(&[
+        public_bind,
+        MCP_TOKEN,
+        ("SPOKES_PUBLIC_URL", "spokes.example.com/mcp"),
+        CLIENT_ID,
+        CLIENT_SECRET,
+        EMAIL,
+    ]);
     assert!(
-        out.contains("SPOKES_PUBLIC_URL 'spokes.example.com/mcp' must be"),
-        "{out}"
+        error.contains("SPOKES_PUBLIC_URL 'spokes.example.com/mcp' must be"),
+        "{error}"
     );
-    // Nothing was created by the refused starts.
+    // Nothing was created for a listener that is off.
     assert!(!dir.join(AUTH_DB_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -32,6 +32,7 @@ async fn start(db_path: &Path, backup: Option<BackupConfig>) -> Server {
         backup,
         hints: true,
         public: None,
+        public_fault: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {

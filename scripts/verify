@@ -20,6 +20,11 @@
 #                                     only if the listener serves the metadata.
 # The token is never printed.
 #
+#   SPOKES_VERIFY_COMPOSE=<file>      is set (either form): the deploy compose at that path
+#                                     (stacks repo, kdev3/spokes/compose.yaml) must give spokes
+#                                     empty Google values while SPOKES_MCP_TOKEN is unset.
+#                                     Needs `docker compose`; only renders the file.
+#
 # Needs curl, jq and python3. Exits non-zero at the first failed check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -198,6 +203,28 @@ check_lan_has_no_oauth() {
   pass "LAN listener serves no OAuth routes (404)"
 }
 
+# --- SPOKE-903: the deploy compose hands spokes no Google value without the static token ---
+# compose_env <file> [token] -> the environment spokes would get, with fake values set
+compose_env() {
+  env -i PATH="$PATH" HOME="$HOME" SPOKES_GOOGLE_CLIENT_ID=fake-client-id \
+    SPOKES_GOOGLE_CLIENT_SECRET=fake-client-secret SPOKES_OAUTH_ALLOWED_EMAIL=verify-owner@example.com \
+    SPOKES_VIEW_SESSION_KEY=fake-session-key ${2:+SPOKES_MCP_TOKEN="$2"} \
+    docker compose --env-file /dev/null -f "$1" config --format json |
+    jq -S '.services.spokes.environment | with_entries(select(.key | test("GOOGLE|OAUTH|PUBLIC|TOKEN")))'
+}
+check_compose() {
+  local file=$1 got
+  got=$(compose_env "$file") || fail "docker compose config failed on $file"
+  [ "$(jq -r '[.SPOKES_GOOGLE_CLIENT_ID, .SPOKES_GOOGLE_CLIENT_SECRET, .SPOKES_OAUTH_ALLOWED_EMAIL, .SPOKES_PUBLIC_URL, .SPOKES_PUBLIC_BIND, .SPOKES_MCP_TOKEN] | map(. // "") | add' <<<"$got")" = "" ] ||
+    fail "compose without SPOKES_MCP_TOKEN still hands spokes a sign-in setting: $got"
+  pass "compose, Google values and no token: spokes gets $(jq -c . <<<"$got")"
+  got=$(compose_env "$file" fake-token) || fail "docker compose config failed on $file"
+  [ "$(jq -r '[.SPOKES_GOOGLE_CLIENT_ID, .SPOKES_GOOGLE_CLIENT_SECRET, .SPOKES_OAUTH_ALLOWED_EMAIL, .SPOKES_PUBLIC_URL, .SPOKES_PUBLIC_BIND] | join(" ")' <<<"$got")" = \
+    "fake-client-id fake-client-secret verify-owner@example.com https://spokes.ogl33t.com 0.0.0.0:8790" ] ||
+    fail "compose with SPOKES_MCP_TOKEN does not turn sign-in on: $got"
+  pass "compose, Google values and a token: the public listener and sign-in are configured"
+}
+
 TMP=$(mktemp -d)
 BODY=$TMP/body
 HEADERS=$TMP/headers
@@ -209,6 +236,10 @@ cleanup() {
 trap cleanup EXIT
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+if [ -n "${SPOKES_VERIFY_COMPOSE:-}" ]; then
+  check_compose "$SPOKES_VERIFY_COMPOSE"
+fi
 
 if [ $# -ge 1 ]; then
   LAN=${1%/}
@@ -245,33 +276,45 @@ oauth_env=(SPOKES_PUBLIC_URL="$ISSUER" SPOKES_GOOGLE_CLIENT_ID=verify.apps.googl
   SPOKES_GOOGLE_CLIENT_SECRET="$GOOGLE_SECRET" SPOKES_OAUTH_ALLOWED_EMAIL="$ALLOWED_EMAIL")
 user_version() { python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$1"; }
 
-# SPOKE-899: a partial setting refuses to start, naming what is missing.
-out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
-  SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT "$BIN" 2>&1) && fail "started with SPOKES_PUBLIC_BIND alone"
-[[ "$out" == *"SPOKES_MCP_TOKEN is missing"* ]] || fail "partial setting said: $out"
-pass "SPOKES_PUBLIC_BIND alone: exits non-zero: ${out##*ERROR }"
-out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
-  SPOKES_MCP_TOKEN="$TOKEN" "$BIN" 2>&1) && fail "started with SPOKES_MCP_TOKEN alone"
-[[ "$out" == *"SPOKES_PUBLIC_BIND is missing"* ]] || fail "partial setting said: $out"
-[[ "$out" != *"$TOKEN"* ]] || fail "the token was printed"
-pass "SPOKES_MCP_TOKEN alone: exits non-zero: ${out##*ERROR }"
-
-# SPOKE-900: the four Google sign-in settings are all or none, and need the public listener.
-out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
-  SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT SPOKES_MCP_TOKEN="$TOKEN" \
-  SPOKES_PUBLIC_URL="$ISSUER" SPOKES_GOOGLE_CLIENT_SECRET="$GOOGLE_SECRET" "$BIN" 2>&1) &&
-  fail "started with two of the four Google sign-in settings"
-[[ "$out" == *"SPOKES_GOOGLE_CLIENT_ID, SPOKES_OAUTH_ALLOWED_EMAIL are missing: set all four or none"* ]] ||
-  fail "partial Google sign-in setting said: $out"
-[[ "$out" != *"$GOOGLE_SECRET"* && "$out" != *"$TOKEN"* ]] || fail "a secret was printed"
-pass "two of the four Google sign-in settings: exits non-zero: ${out##*ERROR }"
-out=$("${clean_env[@]}" SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT \
-  "${oauth_env[@]}" "$BIN" 2>&1) && fail "started with Google sign-in and no public listener"
-[[ "$out" == *"SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing"* ]] ||
-  fail "Google sign-in without the public listener said: $out"
-[[ "$out" != *"$GOOGLE_SECRET"* && "$out" != *"$ALLOWED_EMAIL"* ]] || fail "a secret was printed"
-pass "Google sign-in without the public listener: exits non-zero: ${out##*ERROR }"
-[ ! -e "$TMP/auth.db" ] || fail "a refused start created auth.db"
+# SPOKE-903 (and the faults SPOKE-899 and SPOKE-900 name): an incomplete or invalid public
+# setting logs one error and leaves the LAN listener serving, with the public listener off.
+# lan_only <label> <what the error must say> <SPOKES_X=value>...
+lan_only() {
+  local label=$1 expected=$2 errors secret
+  shift 2
+  local settings=(SPOKES_DB_PATH="$TMP/spokes.db" SPOKES_BIND=127.0.0.1:$LAN_PORT "$@")
+  "${clean_env[@]}" "${settings[@]}" "$BIN" >"$TMP/lan-only.log" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 100); do
+    curl -fsS "http://127.0.0.1:$LAN_PORT/health" >/dev/null 2>&1 && break
+    kill -0 "$SERVER_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -0 "$SERVER_PID" 2>/dev/null || fail "$label: spokes exited: $(cat "$TMP/lan-only.log")"
+  [ "$(curl -fsS "http://127.0.0.1:$LAN_PORT/health")" = ok ] || fail "$label: LAN /health"
+  [ "$(mcp "http://127.0.0.1:$LAN_PORT" initialize)" = 200 ] || fail "$label: LAN /mcp initialize"
+  "${clean_env[@]}" "${settings[@]}" "$BIN" healthcheck || fail "$label: spokes healthcheck"
+  ! curl -s -o /dev/null "http://127.0.0.1:$PUBLIC_PORT/health" || fail "$label: the public listener is up"
+  errors=$(grep ERROR "$TMP/lan-only.log" || true)
+  [ "$(grep -c . <<<"$errors")" = 1 ] || fail "$label: expected one error, got: $(cat "$TMP/lan-only.log")"
+  [[ "$errors" == *"public listener is off"*"$expected"* ]] || fail "$label said: $errors"
+  for secret in "$TOKEN" "$GOOGLE_SECRET" "$ALLOWED_EMAIL"; do
+    ! grep -qF "$secret" "$TMP/lan-only.log" || fail "$label: a secret was printed"
+  done
+  kill "$SERVER_PID" && wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+  pass "$label: LAN /health and /mcp 200, healthcheck passes, public off: ${errors##*ERROR }"
+}
+public_bind=SPOKES_PUBLIC_BIND=127.0.0.1:$PUBLIC_PORT
+lan_only "SPOKES_PUBLIC_BIND alone" "SPOKES_MCP_TOKEN is missing" "$public_bind"
+lan_only "SPOKES_MCP_TOKEN alone" "SPOKES_PUBLIC_BIND is missing" SPOKES_MCP_TOKEN="$TOKEN"
+lan_only "a short token" "SPOKES_MCP_TOKEN must be at least 32" "$public_bind" SPOKES_MCP_TOKEN=short
+lan_only "two of the four Google sign-in settings" \
+  "SPOKES_GOOGLE_CLIENT_ID, SPOKES_OAUTH_ALLOWED_EMAIL are missing" \
+  "$public_bind" SPOKES_MCP_TOKEN="$TOKEN" SPOKES_PUBLIC_URL="$ISSUER" SPOKES_GOOGLE_CLIENT_SECRET="$GOOGLE_SECRET"
+lan_only "Google values and no token (the outage)" \
+  "SPOKES_PUBLIC_BIND, SPOKES_MCP_TOKEN are missing" "${oauth_env[@]}"
+[ ! -e "$TMP/auth.db" ] || fail "a start with the public listener off created auth.db"
 
 # SPOKE-900: a first start without Google sign-in fixes what the to-do database looks like
 # before this slice's settings are turned on.

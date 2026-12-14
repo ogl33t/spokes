@@ -43,6 +43,7 @@ async fn start_cfg(
         backup: None,
         hints: true,
         public: None,
+        public_fault: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {

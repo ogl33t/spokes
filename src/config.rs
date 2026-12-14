@@ -26,9 +26,12 @@ pub struct Config {
     /// `SPOKES_HINTS`: `0` (or `false`, `off`, `no`) leaves the "Next: " hint lines out of
     /// every tool reply (text the user wrote is never touched), for benchmarks and scripts that parse replies. Default on.
     pub hints: bool,
-    /// The public listener (`SPOKES_PUBLIC_BIND` and `SPOKES_MCP_TOKEN`, both or neither),
-    /// where `/mcp` needs a bearer token; `None` serves the LAN listener only.
+    /// The public listener (`SPOKES_PUBLIC_BIND` and `SPOKES_MCP_TOKEN`), where `/mcp`
+    /// needs a bearer token; `None` serves the LAN listener only.
     pub public: Option<PublicConfig>,
+    /// Why the public listener is off although some of its settings are given. Such a
+    /// fault never stops startup: the LAN listener must keep serving.
+    pub public_fault: Option<String>,
 }
 
 /// The second, internet-facing listener: the same app, with `/mcp` behind a token.
@@ -71,15 +74,13 @@ impl OAuthSettings {
     /// Reads the four settings in the order of [`OAUTH_SETTINGS`]: `None` when none is
     /// set, an error naming the missing ones when only some are.
     pub fn from_values(values: [Option<String>; 4]) -> anyhow::Result<Option<Self>> {
-        let missing: Vec<&str> = OAUTH_SETTINGS
-            .iter()
-            .zip(&values)
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| *name)
-            .collect();
-        if missing.len() == OAUTH_SETTINGS.len() {
+        if values.iter().all(Option::is_none) {
             return Ok(None);
         }
+        let given: Vec<(&str, bool)> = OAUTH_SETTINGS
+            .into_iter()
+            .zip(values.iter().map(Option::is_some))
+            .collect();
         let [
             Some(public_url),
             Some(client_id),
@@ -87,20 +88,7 @@ impl OAuthSettings {
             Some(email),
         ] = values
         else {
-            let set: Vec<&str> = OAUTH_SETTINGS
-                .iter()
-                .filter(|name| !missing.contains(name))
-                .copied()
-                .collect();
-            let (is, are) = (
-                if set.len() == 1 { "is" } else { "are" },
-                if missing.len() == 1 { "is" } else { "are" },
-            );
-            anyhow::bail!(
-                "{} {is} set but {} {are} missing: set all four or none",
-                set.join(", "),
-                missing.join(", ")
-            );
+            anyhow::bail!("{}: set all four or none", incomplete(&given));
         };
         Ok(Some(Self {
             public_url: public_origin(&public_url)?,
@@ -108,6 +96,56 @@ impl OAuthSettings {
             google_client_secret: client_secret.trim().to_string(),
             allowed_email: email.trim().to_string(),
             google: crate::oauth::GoogleEndpoints::google(),
+        }))
+    }
+}
+
+/// "A, B are set but C is missing", naming settings only, never their values.
+fn incomplete(given: &[(&str, bool)]) -> String {
+    let named = |set: bool| {
+        let names: Vec<&str> = given
+            .iter()
+            .filter(|(_, is_set)| *is_set == set)
+            .map(|(name, _)| *name)
+            .collect();
+        let verb = if names.len() == 1 { "is" } else { "are" };
+        format!("{} {verb}", names.join(", "))
+    };
+    format!("{} set but {} missing", named(true), named(false))
+}
+
+impl PublicConfig {
+    /// The public listener these settings ask for: `None` when none of them is given, an
+    /// error when they are incomplete (every missing one named) or one is malformed.
+    pub fn from_values(
+        bind: Option<String>,
+        token: Option<String>,
+        oauth: [Option<String>; 4],
+    ) -> anyhow::Result<Option<Self>> {
+        let sign_in = oauth.iter().any(Option::is_some);
+        if bind.is_none() && token.is_none() && !sign_in {
+            return Ok(None);
+        }
+        let mut given: Vec<(&str, bool)> = Vec::new();
+        if sign_in {
+            given.extend(
+                OAUTH_SETTINGS
+                    .into_iter()
+                    .zip(oauth.iter().map(Option::is_some)),
+            );
+        }
+        given.push(("SPOKES_PUBLIC_BIND", bind.is_some()));
+        given.push(("SPOKES_MCP_TOKEN", token.is_some()));
+        let (Some(bind), Some(token), true) = (bind, token, given.iter().all(|(_, set)| *set))
+        else {
+            anyhow::bail!("{}", incomplete(&given));
+        };
+        Ok(Some(Self {
+            bind: bind.trim().parse().with_context(|| {
+                format!("SPOKES_PUBLIC_BIND '{bind}' is not an ip:port address")
+            })?,
+            token: crate::auth::McpToken::new(token)?,
+            oauth: OAuthSettings::from_values(oauth)?,
         }))
     }
 }
@@ -228,29 +266,13 @@ impl Config {
                 _ => anyhow::bail!("SPOKES_HINTS '{v}' must be 1 or 0 (on or off)"),
             },
         };
-        let oauth = OAuthSettings::from_values(OAUTH_SETTINGS.map(get))?;
-        let public = match (get("SPOKES_PUBLIC_BIND"), get("SPOKES_MCP_TOKEN")) {
-            (None, None) if oauth.is_some() => anyhow::bail!(
-                "{} are set but SPOKES_PUBLIC_BIND and SPOKES_MCP_TOKEN are missing: Google sign-in is served on the public listener only",
-                OAUTH_SETTINGS.join(", ")
-            ),
-            (None, None) => None,
-            (Some(_), None) => anyhow::bail!(
-                "SPOKES_PUBLIC_BIND is set but SPOKES_MCP_TOKEN is missing: set both or neither"
-            ),
-            (None, Some(_)) => anyhow::bail!(
-                "SPOKES_MCP_TOKEN is set but SPOKES_PUBLIC_BIND is missing: set both or neither"
-            ),
-            (Some(public_bind), Some(token)) => {
-                let public_bind = public_bind.trim().parse().with_context(|| {
-                    format!("SPOKES_PUBLIC_BIND '{public_bind}' is not an ip:port address")
-                })?;
-                Some(PublicConfig {
-                    bind: public_bind,
-                    token: crate::auth::McpToken::new(token)?,
-                    oauth,
-                })
-            }
+        let (public, public_fault) = match PublicConfig::from_values(
+            get("SPOKES_PUBLIC_BIND"),
+            get("SPOKES_MCP_TOKEN"),
+            OAUTH_SETTINGS.map(get),
+        ) {
+            Ok(public) => (public, None),
+            Err(fault) => (None, Some(format!("{fault:#}"))),
         };
         Ok(Config {
             bind,
@@ -261,6 +283,7 @@ impl Config {
             backup,
             hints,
             public,
+            public_fault,
         })
     }
 }

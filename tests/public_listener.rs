@@ -18,6 +18,10 @@ use spokes::auth::McpToken;
 use spokes::config::{Config, PublicConfig};
 use tokio::sync::oneshot;
 
+#[path = "common/running.rs"]
+mod running;
+use running::{Running, free_addr};
+
 const TOKEN: &str = "test-token-0123456789abcdef0123456789abcdef";
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -128,6 +132,7 @@ async fn public_mcp_needs_the_token_and_the_lan_stays_open() {
             token: McpToken::new(TOKEN).unwrap(),
             oauth: None,
         }),
+        public_fault: None,
     };
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -210,72 +215,6 @@ async fn public_mcp_needs_the_token_and_the_lan_stays_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Runs the real binary with only the given SPOKES_* settings; returns (exit ok, all output).
-fn run_binary(dir: &std::path::Path, env: &[(&str, &str)]) -> (bool, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spokes"));
-    for (k, _) in std::env::vars() {
-        if k.starts_with("SPOKES_") {
-            cmd.env_remove(k);
-        }
-    }
-    cmd.env("SPOKES_DB_PATH", dir.join("spokes.db"))
-        .env("SPOKES_BIND", "127.0.0.1:0");
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.success(), text)
-}
-
-#[test]
-fn a_partial_setting_refuses_to_start_naming_what_is_missing() {
-    let dir = temp_dir("partial");
-    let (ok, out) = run_binary(&dir, &[("SPOKES_PUBLIC_BIND", "127.0.0.1:0")]);
-    assert!(!ok, "{out}");
-    assert!(
-        out.contains("SPOKES_MCP_TOKEN is missing"),
-        "names the missing token: {out}"
-    );
-
-    let (ok, out) = run_binary(&dir, &[("SPOKES_MCP_TOKEN", TOKEN)]);
-    assert!(!ok, "{out}");
-    assert!(
-        out.contains("SPOKES_PUBLIC_BIND is missing"),
-        "names the missing bind: {out}"
-    );
-    assert!(!out.contains(TOKEN), "the token was printed: {out}");
-
-    let (ok, out) = run_binary(
-        &dir,
-        &[
-            ("SPOKES_PUBLIC_BIND", "127.0.0.1:0"),
-            ("SPOKES_MCP_TOKEN", "short"),
-        ],
-    );
-    assert!(!ok, "{out}");
-    assert!(
-        out.contains("SPOKES_MCP_TOKEN must be at least 32"),
-        "{out}"
-    );
-
-    let (ok, out) = run_binary(
-        &dir,
-        &[
-            ("SPOKES_PUBLIC_BIND", "not-an-address"),
-            ("SPOKES_MCP_TOKEN", TOKEN),
-        ],
-    );
-    assert!(!ok, "{out}");
-    assert!(out.contains("SPOKES_PUBLIC_BIND 'not-an-address'"), "{out}");
-    assert!(!out.contains(TOKEN), "the token was printed: {out}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -346,5 +285,101 @@ async fn the_binary_serves_both_listeners_and_never_logs_the_token() {
         !out.to_ascii_lowercase().contains("authorization"),
         "the Authorization header reached the log: {out}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts the real binary with a fault in the public listener's settings and checks what it
+/// must do anyway: serve the LAN (`/health`, `/mcp`, the container's healthcheck), say why
+/// in one error, and print no secret. Returns that error line.
+async fn lan_only(dir: &std::path::Path, env: &[(&str, &str)]) -> String {
+    let running = Running::start(dir, env);
+    let http = Http::new();
+    assert_eq!(
+        http.get(running.lan, "/health").await.status,
+        StatusCode::OK
+    );
+    let init = http.mcp(running.lan, "initialize", None).await;
+    assert_eq!(init.status, StatusCode::OK, "{}", init.body);
+    assert!(running.healthcheck_passes(), "{}", running.output());
+    let out = running.output();
+    for secret in [TOKEN, "hunter2", "owner@"] {
+        assert!(!out.contains(secret), "a secret was printed: {out}");
+    }
+    assert!(!out.contains("public listener: /mcp"), "{out}");
+    running.error_line()
+}
+
+const GOOGLE: [(&str, &str); 4] = [
+    ("SPOKES_PUBLIC_URL", "https://spokes.example.com"),
+    ("SPOKES_GOOGLE_CLIENT_ID", "id.apps.googleusercontent.com"),
+    ("SPOKES_GOOGLE_CLIENT_SECRET", "hunter2-google-secret"),
+    ("SPOKES_OAUTH_ALLOWED_EMAIL", "owner@example.com"),
+];
+
+/// The outage of 2026-12-14: the Google sign-in values reached the container, the token did not.
+#[tokio::test]
+async fn google_values_without_the_token_leave_the_lan_serving() {
+    let dir = temp_dir("no-token");
+    let error = lan_only(&dir, &GOOGLE).await;
+    assert!(
+        error.contains("SPOKES_PUBLIC_BIND, SPOKES_MCP_TOKEN are missing"),
+        "{error}"
+    );
+    // Every missing variable is named at once, whichever group it belongs to.
+    let error = lan_only(&dir, &GOOGLE[1..]).await;
+    assert!(
+        error.contains("SPOKES_PUBLIC_URL, SPOKES_PUBLIC_BIND, SPOKES_MCP_TOKEN are missing"),
+        "{error}"
+    );
+    assert!(!dir.join("auth.db").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_bad_public_setting_turns_the_public_listener_off_and_names_it() {
+    let dir = temp_dir("bad-setting");
+    let free = free_addr().to_string();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_addr = taken.local_addr().unwrap().to_string();
+    let bind = ("SPOKES_PUBLIC_BIND", free.as_str());
+    let token = ("SPOKES_MCP_TOKEN", TOKEN);
+    let cases: [(&[(&str, &str)], &str); 5] = [
+        (&[bind], "SPOKES_MCP_TOKEN is missing"),
+        (&[token], "SPOKES_PUBLIC_BIND is missing"),
+        (
+            &[bind, ("SPOKES_MCP_TOKEN", "short")],
+            "SPOKES_MCP_TOKEN must be at least 32",
+        ),
+        (
+            &[("SPOKES_PUBLIC_BIND", "not-an-address"), token],
+            "SPOKES_PUBLIC_BIND 'not-an-address'",
+        ),
+        (
+            &[("SPOKES_PUBLIC_BIND", taken_addr.as_str()), token],
+            "cannot listen on",
+        ),
+    ];
+    for (env, expected) in cases {
+        let error = lan_only(&dir, env).await;
+        assert!(error.contains(expected), "{expected}: {error}");
+        assert!(
+            std::net::TcpStream::connect(&free).is_err(),
+            "the public listener is up with {env:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_auth_file_that_will_not_open_turns_the_public_listener_off() {
+    let dir = temp_dir("bad-auth-db");
+    std::fs::create_dir_all(dir.join("auth.db")).unwrap();
+    let free = free_addr().to_string();
+    let mut env = GOOGLE.to_vec();
+    env.push(("SPOKES_PUBLIC_BIND", &free));
+    env.push(("SPOKES_MCP_TOKEN", TOKEN));
+    let error = lan_only(&dir, &env).await;
+    assert!(error.contains("auth.db"), "{error}");
+    assert!(std::net::TcpStream::connect(&free).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }

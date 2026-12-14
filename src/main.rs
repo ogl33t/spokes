@@ -54,26 +54,26 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
-    let public_listener = match &config.public {
-        Some(public) => Some(tokio::net::TcpListener::bind(public.bind).await?),
-        None => None,
-    };
+    let mut public_listener = None;
+    if let Some(public) = &config.public {
+        match tokio::net::TcpListener::bind(public.bind).await {
+            Ok(bound) => public_listener = Some(bound),
+            Err(e) => {
+                config.public_fault = Some(format!("cannot listen on {}: {e}", public.bind));
+                config.public = None;
+            }
+        }
+    }
+    if let Some(fault) = &config.public_fault {
+        spokes::server::log_public_listener_off(fault);
+    }
     tracing::info!(
         bind = %config.bind,
         db = %config.db_path.display(),
         "spokes listening; MCP endpoint /mcp"
     );
-    if let Some(public) = &config.public {
-        tracing::info!(bind = %public.bind, "public listener: /mcp needs the bearer token");
-        if let Some(oauth) = &public.oauth {
-            tracing::info!(
-                issuer = %oauth.public_url,
-                "Google sign-in is on: /mcp also accepts access tokens issued at /oauth"
-            );
-        }
-    }
     spokes::serve(listener, public_listener, &config, shutdown_signal()).await?;
     tracing::info!("spokes stopped");
     Ok(())

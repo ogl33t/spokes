@@ -13,7 +13,7 @@ Spokes is one tree of to-dos shared by every agent and the user. You read it to 
 | Transport | MCP Streamable HTTP, stateless (2026-07-28 protocol and older initialize-based clients both work) |
 | Endpoint | `http://<host>:8787/mcp` (container port `8787`; the host port is whatever the deploy maps) |
 | Health | `GET http://<host>:8787/health` → `ok` |
-| Auth | None. LAN or private network only |
+| Auth | None on the LAN listener (LAN or private network only). A public listener, where the deploy has one, needs a token on `/mcp`: see [Over the internet](#over-the-internet) |
 | Browser calls | Refused: a request with an `Origin` header gets 403 unless `SPOKES_ALLOWED_ORIGINS` lists it. MCP clients send none |
 
 Client setup:
@@ -35,6 +35,20 @@ Project-file forms:
 { "mcpServers": { "spokes": { "type": "http", "url": "http://localhost:8787/mcp" } } }
 // OpenCode 2.3: opencode.json
 { "mcp": { "servers": { "spokes": { "type": "remote", "url": "http://localhost:8787/mcp" } } } }
+```
+
+### Over the internet
+
+A deploy with the [public listener](reference.md#google-sign-in-oauth-on-the-public-listener) serves `https://<host>/mcp`, and `/mcp` there always needs a token.
+
+- **claude.ai and ChatGPT:** add `https://<host>/mcp` as a custom connector by URL. Leave the client id and secret empty: the connector registers itself and sends you to Google. Only the one allowed account gets in. A connector added on claude.ai on the web is also there on the phone.
+- **Claude Code and other clients that take headers:** send the static token, `SPOKES_MCP_TOKEN`, as a bearer token. No browser is needed, so headless sessions work.
+
+```sh
+claude mcp remove spokes --scope user   # only if an older entry exists
+claude mcp add --transport http --scope user spokes https://<host>/mcp \
+  --header "Authorization: Bearer <SPOKES_MCP_TOKEN>"
+claude mcp get spokes                   # expect: Status: ✔ Connected
 ```
 
 On connect the server sends short instructions. If a state or field is unclear, call `guide` once (no arguments; it changes nothing).

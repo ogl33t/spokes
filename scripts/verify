@@ -20,6 +20,12 @@
 #                                     only if the listener serves the metadata.
 # The token is never printed.
 #
+#   SPOKES_VERIFY_HOST=<url>          is set (with <lan-url>): the public hostname as the internet
+#                                     sees it, e.g. https://spokes.ogl33t.com. Without any
+#                                     credentials POST /mcp must get Spokes' own 401 naming the
+#                                     resource metadata (not a Cloudflare Access 403), and
+#                                     /api/tree must still be refused. Read-only.
+#
 #   SPOKES_VERIFY_COMPOSE=<file>      is set (either form): the deploy compose at that path
 #                                     (stacks repo, kdev3/spokes/compose.yaml) must give spokes
 #                                     empty Google values while SPOKES_MCP_TOKEN is unset.
@@ -203,6 +209,25 @@ check_lan_has_no_oauth() {
   pass "LAN listener serves no OAuth routes (404)"
 }
 
+# --- SPOKE-901: the public hostname after the cutover ---
+# /mcp is guarded by Spokes alone; the rest of the host stays behind a sign-in. Spokes' public
+# listener serves /api with no auth, so /api/tree answering 200 means the tunnel sends too much
+# of the host to it.
+check_cutover() {
+  local base=$1 status challenge
+  status=$(mcp "$base" tools/list)
+  [ "$status" = 401 ] || fail "$base/mcp without credentials: HTTP $status, expected 401 from Spokes"
+  challenge=$(grep -i '^www-authenticate:' "$HEADERS" | tr -d '\r' || true)
+  [[ "$challenge" == *"resource_metadata=\"$base/.well-known/oauth-protected-resource/mcp\""* ]] ||
+    fail "the 401 from $base/mcp does not name the resource metadata: '$challenge'"
+  pass "$base/mcp without credentials: HTTP 401, $challenge"
+  status=$(curl -sS -o /dev/null -w '%{http_code}' "$base/api/tree")
+  case $status in
+    302 | 401 | 403) pass "$base/api/tree without credentials is refused ($status)" ;;
+    *) fail "$base/api/tree without credentials: HTTP $status, expected it to be refused" ;;
+  esac
+}
+
 # --- SPOKE-903: the deploy compose hands spokes no Google value without the static token ---
 # compose_env <file> [token] -> the environment spokes would get, with fake values set
 compose_env() {
@@ -253,6 +278,9 @@ if [ $# -ge 1 ]; then
     check_oauth "${SPOKES_VERIFY_PUBLIC_URL%/}" "${SPOKES_VERIFY_ISSUER:-}" "${SPOKES_VERIFY_ISSUER:+yes}"
   elif [ -n "${SPOKES_VERIFY_ISSUER:-}" ]; then
     fail "SPOKES_VERIFY_ISSUER needs SPOKES_VERIFY_PUBLIC_URL (the OAuth routes are on the public listener)"
+  fi
+  if [ -n "${SPOKES_VERIFY_HOST:-}" ]; then
+    check_cutover "${SPOKES_VERIFY_HOST%/}"
   fi
   echo "verify: all checks passed"
   exit 0
